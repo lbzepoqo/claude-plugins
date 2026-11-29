@@ -31,7 +31,7 @@ If Haiku fails, names no level, or takes longer than 4 seconds, the turn runs at
 
 ## Cost
 
-At most one Haiku call per turn that a request of yours starts, which reads the request cut to 1,500 characters and the previous one cut to 300. Short replies are not sent. A request typed while a turn runs is sent only if it starts a turn of its own: Claude Code may hand it to the running turn instead, and then it keeps that turn's level. The plugin can't tell a request you typed in an Agent SDK host from one the host wrote itself, so in T3 Code both are read. The turn's first request waits for it, up to 4 seconds. A raised turn costs what that effort level costs.
+At most one Haiku call per turn that a request of yours starts, which reads the request cut to 1,500 characters and the previous one cut to 300. Short replies are not sent. A request typed while a turn runs is sent only if it starts a turn of its own: Claude Code may hand it to the running turn instead, and then it keeps that turn's level. The plugin can't tell a request you typed in an Agent SDK host from one the host wrote itself, so in T3 Code both are read. The turn's first request waits for it, up to 4 seconds; in testing Haiku answered in under a second. Measured with Claude Code's own cost estimate, one call costs about $0.00007 for a typical request and about $0.0002 at the longest, so 1,000 requests come to roughly $0.07 to $0.20. On a Claude subscription that counts toward your plan's usage, not a bill. A raised turn costs what that effort level costs, which is far more than the Haiku call. A turn you didn't start, such as a background task's notice or another session's message, keeps the level of your last request.
 
 ## Install
 

@@ -119,8 +119,9 @@ export const register: Register = (on, options) => {
     // A prompt sent while no turn ran starts its turn before its hook chain returns, so the one entering
     // is this turn's, whatever a hook below rewrote. Otherwise the turn's text, the prompt as every prompt
     // hook left it, names it: the last of those queued, which go out together. Only one prompt enters
-    // at a time: Claude Code holds a plugin's `$.prompt.submit` until the turn of a prompt still in its
-    // hooks has completed (checked live on v2.1.332, interactive and -p), so none overtakes it.
+    // at a time: Claude Code holds a plugin's `$.prompt.submit`, a background task's notice and a peer
+    // session's message until the turn of a prompt still in its hooks has completed (checked live on
+    // v2.1.332; plugin prompts in the terminal and -p, the others in the terminal), so none overtakes it.
     const entering = waiting.find(x => x.isEntering)
     const index = entering ? waiting.indexOf(entering) : waiting.findLastIndex(x => x.text === text)
     const entry = waiting[index]
