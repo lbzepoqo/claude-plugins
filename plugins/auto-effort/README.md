@@ -33,6 +33,8 @@ If Haiku fails, names no level, or takes longer than 4 seconds, the turn runs at
 
 At most one Haiku call per turn that a request of yours starts, which reads the request cut to 1,500 characters and the previous one cut to 300. Short replies are not sent. A request typed while a turn runs is sent only if it starts a turn of its own: Claude Code may hand it to the running turn instead, and then it keeps that turn's level. The plugin can't tell a request you typed in an Agent SDK host from one the host wrote itself, so in T3 Code both are read. The turn's first request waits for it, up to 4 seconds; in testing Haiku answered in under a second. Measured with Claude Code's own cost estimate, one call costs about $0.00007 for a typical request and about $0.0002 at the longest, so 1,000 requests come to roughly $0.07 to $0.20. On a Claude subscription that counts toward your plan's usage, not a bill. A raised turn costs what that effort level costs, which is far more than the Haiku call. A turn you didn't start, such as a background task's notice or another session's message, keeps the level of your last request.
 
+It does not save usage compared with running at high all the time. In a test of 8 tasks at each level (Opus 5.5, November 2026), routine requests cost about the same at medium and high (2% apart), while xhigh cost about 1.8 times as much as high on hard ones. With the default ceiling (xhigh) that comes to about 9% more than always high; with the ceiling at high, about the same. What it buys is xhigh on the requests that need it without running every turn there.
+
 ## Install
 
 ```sh
