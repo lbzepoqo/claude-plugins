@@ -27,6 +27,11 @@
       "description": "Shows a toast when a prompt starts a different topic than the earlier requests in the session, so you can /clear first"
     },
     {
+      "name": "auto-effort",
+      "source": "./plugins/auto-effort",
+      "description": "Raises a turn's reasoning effort above the session's level when the request needs it: a Haiku call reads each request before the turn starts, so you can leave the session at medium"
+    },
+    {
       "name": "memory-hints",
       "source": "./plugins/memory-hints",
       "description": "Points Claude to the saved auto-memory notes that match each prompt you type, so a note is read before the work it applies to instead of sitting unread behind its index line"

@@ -1,0 +1,19 @@
+{
+  "name": "auto-effort",
+  "version": "0.1.0",
+  "description": "Raises a turn's reasoning effort above the session's level when the request needs it: a Haiku call reads each request before the turn starts, so you can leave the session at medium",
+  "author": {
+    "name": "lbzepoqo",
+    "url": "https://github.com/lbzepoqo"
+  },
+  "repository": "https://github.com/lbzepoqo/claude-plugins",
+  "license": "MIT",
+  "userConfig": {
+    "ceiling": {
+      "type": "string",
+      "title": "Highest level",
+      "description": "The level very hard requests run at: high, xhigh or max. Hard requests run at high, or at this level when it is lower. A level you set yourself above it still applies",
+      "default": "xhigh"
+    }
+  }
+}
