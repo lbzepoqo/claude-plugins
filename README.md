@@ -44,3 +44,13 @@ claude plugin install <plugin>@lbzepoqo
 ```
 
 Restart Claude Code after installing. Each plugin works on its own; install only the ones you want.
+
+## Developing
+
+Each plugin's `tsconfig.json` reads the Claude Code API types from its `.claude-plugin/types/` (gitignored). Claude Code rewrites them only when an interactive session loads the plugin; `claude -p` and `claude plugin test` leave them as they are. After a Claude Code update, start one in the plugin's folder and quit before typechecking, then check that the first line of `.claude-plugin/types/claude-code/index.d.ts` names the version `claude --version` prints. A folder Claude Code does not trust yet stops at the trust prompt instead.
+
+```sh
+cd plugins/<plugin>
+tmux new -d -s types 'claude --plugin-dir .'; sleep 5; tmux kill-session -t types
+head -1 .claude-plugin/types/claude-code/index.d.ts
+```
