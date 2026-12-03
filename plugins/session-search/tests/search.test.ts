@@ -141,6 +141,15 @@ test('a snippet is about 200 characters around the match, whitespace folded, sec
   expect(near.startsWith('…')).toBe(true)
 })
 
+test('a regex match longer than the snippet shows its two ends', () => {
+  const text = `before sanction ${'z'.repeat(50_000)} round after`
+  const cut = snippet(text, query('/sanction.*round/'))!
+  expect(cut.length).toBeLessThanOrEqual(203)
+  expect(cut.startsWith('…sanction')).toBe(true)
+  expect(cut.endsWith('round…')).toBe(true)
+  expect(snippet('sanction round', query('/sanction.*round/'))).toBe('sanction round')
+})
+
 test('redaction keeps the name and hides the value', () => {
   const name = ['API', 'KEY'].join('_')
   expect(scrub(`${name}=abcdefghijklmnop`)).toBe(`${name}=${tag('secret-value')}`)

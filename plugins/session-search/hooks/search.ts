@@ -353,6 +353,15 @@ export const snippet = (text: string, query: Query, width = 200): string | undef
   const clean = scrub(text.slice(lineStart, lineEnd))
   const found = findIn(clean, query)
   if (!found) return undefined
+  // A regex such as /a.*b/ can match thousands of characters: show the match's two ends, not all of it.
+  if (found.length > width) {
+    const half = Math.floor(width / 2)
+    const head = clean.slice(found.index, found.index + half)
+    const tail = clean.slice(found.index + found.length - half, found.index + found.length)
+    const isCutBefore = found.index > 0 || lineStart > 0
+    const isCutAfter = found.index + found.length < clean.length || lineEnd < text.length
+    return `${isCutBefore ? '…' : ''}${flatten(head)}…${flatten(tail)}${isCutAfter ? '…' : ''}`
+  }
   const room = Math.max(0, width - found.length)
   let start = Math.max(0, found.index - Math.floor(room / 2))
   const end = Math.min(clean.length, start + Math.max(width, found.length))

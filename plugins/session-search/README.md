@@ -52,13 +52,13 @@ Requires `rg` or GNU `grep` on the PATH (macOS's grep lacks the options used). W
 
 I asked 11 questions about my own past sessions of the last four weeks in plain words, such as "Find the session where we got rid of that ban list" or "Did we ever look at that project to see if it clashes with my setup?" (with the real names), through `claude -p` with Haiku and only these two tools. Each answer had to end with the id of one session. In all 11 it was the session I had in mind, after 1 to 6 tool calls and 12 to 31 seconds; in 9 Claude also read part of it.
 
-These are the easy case: I wrote each question from a session's first prompt, so the question shares words with it. A question in words the session never used finds nothing, since there is no semantic search.
+These are the easy case: I wrote each question from a session's first prompt, so the question shares words with it. There is no semantic search, so a question in words the session never used is found only when Claude guesses words the session did use.
 
-The hard case, measured with version 0.2.0: 12 questions about Claude Code, Codex and Antigravity sessions on two machines (about 2,000 sessions), each written so that none of its telling words appears anywhere in the target session, for example "smurf detection" for a session that only says "alt accounts". Same setup: Haiku, these two tools, one session id per answer.
+The hard case, measured with version 0.2.0: 12 questions about Claude Code, Codex and Antigravity sessions from Windows and WSL on one PC (about 2,200 transcript files), each written so that none of its telling words appears anywhere in the target session, for example "smurf detection" for a session that says "alt account" instead. All 12 ran from WSL, with a copy of the Windows transcripts on WSL's own disk. Same setup otherwise: Haiku, these two tools, one session id per answer.
 
 - 6 answers named the target, after 7 to 16 tool calls and 44 to 82 seconds. Haiku got there by trying other words until one hit.
 - 2 named a different session that had the same first prompt (the same task run twice), after 2 to 4 tool calls and 27 to 33 seconds.
-- 4 missed. In none of them did the target appear in any result. Three were paraphrase misses that only a search by meaning would fix (one of those questions also described its session poorly). In the fourth, Haiku did try the right word, but 123 sessions contained it because a hook writes it into many sessions, and the target was not among the newest ones shown.
+- 4 missed. In none of them did the target appear in any result. In three, none of Haiku's 10 to 18 searches used a word the session contains (one of those questions also described its session poorly). In the fourth, Haiku did try the right word, but 123 sessions contained it because a hook writes it into many sessions, and the target was not among the newest ones shown.
 - All 12 runs cost about $0.10 in total.
 
 ## Install
