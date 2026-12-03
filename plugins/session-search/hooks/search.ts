@@ -65,6 +65,11 @@ export type Entry = {
   summary?: string
   /** For `user`: T3 Code relayed it from another agent or a scheduled task; the user did not type it. */
   relayed?: boolean
+  /**
+   * For `user`: a program sent it in the user's place and it is no prompt: a plugin's or a background task's message
+   * (Claude Code records their `origin`), or T3 Code's report that a delegated task finished.
+   */
+  notice?: boolean
 }
 
 export type TranscriptRecord = {
@@ -171,9 +176,26 @@ export const typedText = (raw: string): { text: string; relayed: boolean } => {
   return note ? { text: text.slice(note[0].length), relayed: true } : { text, relayed: false }
 }
 
-const userEntry = (raw: string): Entry => {
-  const { text, relayed } = typedText(raw)
-  return relayed ? { role: 'user', text, relayed } : { role: 'user', text }
+/** T3 Code's report, sent as a user message, that a task it delegated has finished. */
+const DELEGATED_REPORT = /^\s*Delegated task node:delegated-task:/
+
+/** T3 Code's note, after it restarted, listing background work it cancelled; a message it held back follows `User message:`. */
+const T3_RESTART = /^\s*Note: the T3 server restarted, [^\n]*\n(?:[ \t]*- [^\n]*(?:\n|$))*/
+const HELD_MESSAGE = /^\s*User message:\n/
+
+const userEntry = (raw: string, isNotice = false): Entry => {
+  let { text, relayed } = typedText(raw)
+  let notice = isNotice
+  const restart = T3_RESTART.exec(text)
+  if (restart) {
+    // The note is T3 Code's; the message after it is classified as if it came alone, and without one the turn is a notice.
+    const rest = text.slice(restart[0].length)
+    const held = HELD_MESSAGE.exec(rest)
+    if (held) ({ text, relayed } = typedText(rest.slice(held[0].length)))
+    else notice = true
+  }
+  notice ||= DELEGATED_REPORT.test(text)
+  return { role: 'user', text, ...(relayed ? { relayed } : {}), ...(notice ? { notice } : {}) }
 }
 
 /** Codex user messages it writes itself: AGENTS.md, the environment and plugin notes. */
@@ -182,6 +204,21 @@ const CODEX_ADDED = /^\s*(?:# AGENTS\.md instructions|<environment_context>|<rec
 const USER_SHELL = /^\s*<user_shell_command>\s*<command>\s*([\s\S]*?)\s*<\/command>(?:\s*<result>\s*([\s\S]*)<\/result>)?/
 /** The tool name a command the user ran shows under. */
 export const USER_SHELL_NAME = 'user shell'
+/**
+ * A command the user ran with `!` in Claude Code, recorded as a user turn, or its output, recorded as the next one: the
+ * command shows as a tool call and the output as its result, like Codex's above.
+ */
+const claudeShell = (text: string): Entry[] | undefined => {
+  const trimmed = text.trim()
+  const input = /^<bash-input>([\s\S]*)<\/bash-input>$/.exec(trimmed)
+  if (input) {
+    const command = input[1]!.trim()
+    return [{ role: 'tool', name: USER_SHELL_NAME, text: command, summary: command }]
+  }
+  if (!/^<bash-(?:stdout|stderr)>/.test(trimmed) || !/<\/bash-(?:stdout|stderr)>$/.test(trimmed)) return undefined
+  const output = trimmed.replace(/<\/?bash-(?:stdout|stderr)>/g, '\n').trim()
+  return output ? [{ role: 'result', text: output }] : []
+}
 /** Items older rollouts keep on the line itself, with no time, instead of in a `response_item` record. */
 const CODEX_ITEMS = new Set(['message', 'function_call', 'function_call_output', 'custom_tool_call', 'custom_tool_call_output'])
 
@@ -231,8 +268,11 @@ const parseAntigravity = (parsed: Record<string, unknown>): TranscriptRecord | u
   return { sessionId: '', timestamp: typeof parsed.created_at === 'string' ? parsed.created_at : '', cwd: '', isSidechain: false, isMeta: false, entries }
 }
 
-/** The summary of an earlier thread T3 Code hands a new provider as its first prompt: harness text, like a compaction summary. */
-const HANDOFF = /^\s*Context handoff \(full_thread_summary\):/
+/**
+ * The summary of an earlier thread, or of what changed since, that T3 Code hands a provider as a prompt: harness text,
+ * like a compaction summary.
+ */
+const HANDOFF = /^\s*Context handoff \([\w-]+\):/
 
 /** One line of a transcript, or undefined when it is not a user or assistant message (titles, API logs, attachments). */
 export const parseRecord = (line: string, format: Format = 'claude'): TranscriptRecord | undefined => {
@@ -260,10 +300,17 @@ const parseLine = (line: string, format: Format): TranscriptRecord | undefined =
   const message = parsed.message as { content?: unknown } | undefined
   const content = message?.content
   const isMeta = parsed.isMeta === true || parsed.isCompactSummary === true
+  // Claude Code records who sent a user message; anyone but the user (a plugin, a background task) sent a notice.
+  const origin = parsed.origin as { kind?: unknown } | undefined
+  const isNotice = typeof origin?.kind === 'string' && origin.kind !== 'human'
   const entries: Entry[] = []
   const blocks: Block[] = typeof content === 'string' ? [{ type: 'text', text: content }] : Array.isArray(content) ? content : []
   for (const block of blocks) {
-    if (block?.type === 'text' && typeof block.text === 'string') entries.push(type === 'user' ? userEntry(block.text) : { role: type, text: block.text })
+    if (block?.type === 'text' && typeof block.text === 'string') {
+      const shell = type === 'user' ? claudeShell(block.text) : undefined
+      if (shell) entries.push(...shell)
+      else entries.push(type === 'user' ? userEntry(block.text, isNotice) : { role: type, text: block.text })
+    }
     else if (block?.type === 'tool_use') entries.push({ role: 'tool', name: typeof block.name === 'string' ? block.name : 'tool', text: toolInputText(block.input), summary: toolSummary(block.input) })
     else if (block?.type === 'tool_result') entries.push({ role: 'result', text: resultText(block.content) })
   }
@@ -400,6 +447,7 @@ export type Snip = {
   role: Entry['role']
   name?: string
   relayed?: boolean
+  notice?: boolean
   isSidechain: boolean
   text: string
   score: number
@@ -415,6 +463,10 @@ export type SessionHit = {
   last: string
   hits: number
   terms: Set<string>
+  /** The terms found in the session's own prompts: a user turn, typed or relayed, not a notice or a subagent's. */
+  promptTerms: Set<string>
+  /** A Codex rollout of a subagent another agent spawned: its user turns are that agent's, so none counts as a prompt. */
+  isSubagent?: boolean
   snippets: Snip[]
 }
 
@@ -428,9 +480,47 @@ export const mainTranscript = (file: string): string => {
 
 const MAX_SNIPPETS = 3
 
+/**
+ * Text only the `session_meta` line of a Codex subagent's rollout holds, whether another agent spawned it (`thread_spawn`)
+ * or Codex runs it itself (`other`, such as its approval `guardian`); the prefilter looks for it as well as the query.
+ */
+export const CODEX_SUBAGENT_NEEDLE = '"source":{"subagent"'
+
+/** Whether a Codex line is the `session_meta` of a subagent's rollout. */
+export const isCodexSubagentMeta = (line: string): boolean => {
+  if (!line.includes(CODEX_SUBAGENT_NEEDLE)) return false
+  const parsed = parseJson(line) as { type?: unknown; payload?: { source?: unknown } } | undefined
+  const source = parsed?.type === 'session_meta' ? parsed.payload?.source : undefined
+  return typeof source === 'object' && source !== null && 'subagent' in source
+}
+
+/** Per search, the Codex rollouts whose `session_meta` says another agent spawned them: by file, since a copy may differ. */
+const subagentFiles = new WeakMap<Map<string, SessionHit>, Set<string>>()
+
+const newHit = (id: string, format: Format, file: string, cwd: string, when: string): SessionHit => ({
+  id,
+  format,
+  file: mainTranscript(file),
+  cwd,
+  first: when,
+  last: when,
+  hits: 0,
+  terms: new Set(),
+  promptTerms: new Set(),
+  snippets: [],
+})
+
 /** Adds one prefiltered line, the `number`th of its file, to the sessions found so far. */
 export const collect = (sessions: Map<string, SessionHit>, file: string, line: string, options: SearchOptions, number?: number): void => {
   const format = formatOf(file)
+  if (format === 'codex' && isCodexSubagentMeta(line)) {
+    // The first line of the rollout, so it comes before the lines of that file that match.
+    let files = subagentFiles.get(sessions)
+    if (!files) subagentFiles.set(sessions, (files = new Set()))
+    files.add(file)
+    return
+  }
+  const isSubagentFile = format === 'codex' && subagentFiles.get(sessions)?.has(file) === true
   const record = parseRecord(line, format)
   if (!record) return
   const id = record.sessionId || sessionIdFromPath(file)
@@ -449,33 +539,46 @@ export const collect = (sessions: Map<string, SessionHit>, file: string, line: s
     const found = termsIn(entry.text, options.query)
     if (!found.length) continue
     let session = sessions.get(id)
-    if (!session) {
-      session = { id, format, file: mainTranscript(file), cwd: record.cwd, first: when, last: when, hits: 0, terms: new Set(), snippets: [] }
-      sessions.set(id, session)
-    }
+    if (!session) sessions.set(id, (session = newHit(id, format, file, record.cwd, when)))
     session.hits++
-    for (const term of found) session.terms.add(term)
+    if (isSubagentFile) session.isSubagent = true
+    const isSidechain = record.isSidechain || isSubagentFile
+    const isPrompt = entry.role === 'user' && !entry.notice && !isSidechain
+    for (const term of found) {
+      session.terms.add(term)
+      if (isPrompt) session.promptTerms.add(term)
+    }
     if (when && (!session.first || when < session.first)) session.first = when
     if (when > session.last) session.last = when
     if (!record.isSidechain && session.cwd !== record.cwd && record.cwd) session.cwd = record.cwd
-    // Keep the snippets that show the most terms, the earliest first among equals.
-    const weakest = session.snippets.reduce<number>((low, snip, index) => (low < 0 || snip.score < session.snippets[low]!.score ? index : low), -1)
-    if (session.snippets.length < MAX_SNIPPETS || (weakest >= 0 && found.length > session.snippets[weakest]!.score)) {
+    // Keep the snippets that show the most terms, a prompt's before others with as many (it is why the session ranks
+    // where it does), the earliest first among equals: a stronger one drops the latest of the weakest. The list stays in
+    // the order the hits came, so the last of the equally weak is the latest.
+    const score = found.length + (isPrompt ? 0.5 : 0)
+    const weakest = session.snippets.reduce<number>((low, snip, index) => (low < 0 || snip.score <= session.snippets[low]!.score ? index : low), -1)
+    if (session.snippets.length < MAX_SNIPPETS || (weakest >= 0 && score > session.snippets[weakest]!.score)) {
       const text = snippet(entry.text, options.query)
       if (text === undefined) continue
       const isOwn = mainTranscript(file) === file
-      const snip: Snip = { timestamp: record.timestamp, line: isOwn ? number : undefined, role: entry.role, name: entry.name, relayed: entry.relayed, isSidechain: record.isSidechain, text, score: found.length }
-      if (session.snippets.length < MAX_SNIPPETS) session.snippets.push(snip)
-      else session.snippets[weakest] = snip
+      const snip: Snip = { timestamp: record.timestamp, line: isOwn ? number : undefined, role: entry.role, name: entry.name, relayed: entry.relayed, notice: entry.notice, isSidechain, text, score }
+      if (session.snippets.length >= MAX_SNIPPETS) session.snippets.splice(weakest, 1)
+      session.snippets.push(snip)
     }
   }
 }
 
-/** The sessions that hold every term, newest activity first. */
+/**
+ * The sessions that hold every term: first those whose own prompts hold the most terms, then the newest activity. A word
+ * that hooks or habits put into many answers (a quota note, say) would otherwise bury the one session that asked about it.
+ */
 export const ranked = (sessions: Map<string, SessionHit>, query: Query): SessionHit[] => {
   const needed = query.regex ? 1 : query.terms.length
-  return [...sessions.values()].filter(session => session.terms.size >= needed).sort((a, b) => (a.last < b.last ? 1 : a.last > b.last ? -1 : b.hits - a.hits))
+  return [...sessions.values()]
+    .filter(session => session.terms.size >= needed)
+    .sort((a, b) => promptCount(b) - promptCount(a) || (a.last < b.last ? 1 : a.last > b.last ? -1 : b.hits - a.hits))
 }
+
+const promptCount = (session: SessionHit) => (session.isSubagent ? 0 : session.promptTerms.size)
 
 /** The sessions whose folder is within `project`; one whose folder is unknown (Antigravity records none) is left out. */
 export const byFolder = (sessions: SessionHit[], project: string | undefined): SessionHit[] =>
@@ -527,7 +630,7 @@ export const titleOf = (lines: Iterable<string>, format: Format = 'claude'): { t
   for (const line of lines) {
     const record = parseRecord(line, format)
     if (!record || record.isMeta || record.isSidechain) continue
-    const entry = record.entries.find(entry => entry.role === 'user')
+    const entry = record.entries.find(entry => entry.role === 'user' && !entry.notice)
     if (!entry?.text) continue
     // Scrubbed before it is flattened and cut: the .env rule needs its line starts, and a cut key is too short to match.
     const flat = flatten(scrub(entry.text.replace(COMMAND_TEXT, ' ')))
@@ -545,7 +648,10 @@ const cut = (text: string, length: number) => (text.length > length ? `${text.sl
 /** How read_session and the snippets name a prompt T3 Code relayed from another agent or a scheduled task. */
 const RELAYED = 'relayed by T3 Code'
 
-const label = (snip: Snip) => `${snip.isSidechain ? 'subagent ' : ''}${snip.role === 'tool' ? `tool ${snip.name}` : snip.relayed ? RELAYED : snip.role}`
+/** How they name a user message that a program sent in the user's place. */
+const NOTICE = 'notice'
+
+const label = (snip: Snip) => `${snip.isSidechain ? 'subagent ' : ''}${snip.role === 'tool' ? `tool ${snip.name}` : snip.notice ? NOTICE : snip.relayed ? RELAYED : snip.role}`
 
 export type Rendered = { session: SessionHit; title?: string; relayed?: boolean }
 
@@ -559,7 +665,7 @@ export const renderResults = (
   // rg counts the files it read; grep does not, and a second pass to count them costs as much as the search.
   const scope = `${stats.files !== undefined ? `${stats.files} transcripts` : 'searched'} in ${(stats.ms / 1000).toFixed(1)} s with ${stats.tool}${stats.includeResults ? '' : ', tool results not searched'}`
   const head = total
-    ? `${total} session${total === 1 ? '' : 's'} match ${query.label} (${scope})${total > shown.length ? `; the ${shown.length} with the newest matches shown` : ''}.`
+    ? `${total} session${total === 1 ? '' : 's'} match ${query.label} (${scope})${total > shown.length ? `; shown: the ${shown.length} whose own prompts hold the most of the query, then the newest` : ''}.`
     : `No session matches ${query.label} (${scope}).`
   const blocks = shown.map(({ session, title, relayed }, index) => {
     const dates = session.first.slice(0, 10) === session.last.slice(0, 10) ? session.first.slice(0, 10) : `${session.first.slice(0, 10)} to ${session.last.slice(0, 10)}`
@@ -624,7 +730,7 @@ export const renderRecord = (record: TranscriptRecord, cap = 300): string | unde
     .filter(part => part && !part.endsWith(': '))
   if (!parts.length) return undefined
   const typed = record.entries.find(entry => entry.role === 'user' || entry.name === USER_SHELL_NAME)
-  const role = !typed ? 'assistant' : typed.relayed ? RELAYED : 'user'
+  const role = !typed ? 'assistant' : typed.notice ? NOTICE : typed.relayed ? RELAYED : 'user'
   // Older Codex records have no time.
   const labels = [record.timestamp, record.isSidechain ? 'subagent' : '', role].filter(Boolean).join(' ')
   return `[${labels}] ${cut(parts.join(' | '), cap)}`

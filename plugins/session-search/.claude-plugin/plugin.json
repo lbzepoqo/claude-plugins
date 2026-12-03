@@ -1,6 +1,6 @@
 {
   "name": "session-search",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Gives Claude a search over your past Claude Code, Codex and Antigravity sessions: it greps the raw transcripts on demand, with no index, no model calls and nothing added at session start",
   "author": {
     "name": "lbzepoqo",

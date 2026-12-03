@@ -1,6 +1,8 @@
 import type { EngineInterface, Register } from 'claude-code'
 import {
   anchorNeedles,
+  CODEX_SUBAGENT_NEEDLE,
+  isCodexSubagentMeta,
   codexFolder,
   collect,
   FORMAT_NAMES,
@@ -24,7 +26,7 @@ import {
 
 // Kept short: with `loadTools` on, both descriptions and schemas go with every request.
 export const SEARCH_DESCRIPTION =
-  'Searches past agent sessions on this machine (Claude Code, Codex, Antigravity; not this one) by their transcripts. Query: words that must all occur in a session, a "quoted phrase", or /regex/. Lists matching sessions, newest first, with id, dates, folder, first prompt and snippets.'
+  'Searches past agent sessions on this machine (Claude Code, Codex, Antigravity; not this one) by their transcripts. Query: words that must all occur in a session, a "quoted phrase", or /regex/. Lists matching sessions, those whose own prompts hold the most of the words first, then the newest, with id, dates, folder, first prompt and snippets.'
 export const READ_DESCRIPTION = 'Shows the messages of a past session around a line, timestamp or snippet that search_sessions returned, 300 characters each.'
 
 const searchSchema = {
@@ -187,7 +189,13 @@ async function searchSessions($: EngineInterface, input: Record<string, unknown>
   const options = { query, project: typeof input.project === 'string' ? input.project : undefined, since, includeResults, exclude }
   const sessions = new Map<string, SessionHit>()
   let files: number | undefined
-  const outcome = await eachLine($, prefilterArgv(tool, query.prefilter.fixed, query.prefilter.patterns, roots), line => {
+  // Also the line that marks a Codex rollout a subagent's, so its turns do not rank as the user's prompts. grep -P takes one
+  // pattern only, so there the marker and the regex become one alternation, the marker first: a regex can end inside a
+  // quote (`\Q`) that would swallow anything after it.
+  const { fixed, patterns: own } = query.prefilter
+  const marker = fixed ? CODEX_SUBAGENT_NEEDLE : CODEX_SUBAGENT_NEEDLE.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const patterns = fixed || tool === 'rg' ? [...own, marker] : [`${marker}|${own.join('|')}`]
+  const outcome = await eachLine($, prefilterArgv(tool, fixed, patterns, roots), line => {
     const found = parseNumbered(line)
     if (!found) {
       const searched = /^(\d+) files searched$/.exec(line)
@@ -222,7 +230,9 @@ const HEAD_NEEDLES: Record<Format, string[]> = {
 /** The session's first typed prompt, from the first user lines of its transcript, and a Codex session's folder. */
 async function head($: EngineInterface, tool: Searcher, file: string, format: Format): Promise<Head> {
   const each = HEAD_NEEDLES[format].flatMap(needle => ['-e', needle])
-  const argv = tool === 'rg' ? ['rg', '--no-config', '-a', '--no-filename', '--no-line-number', '-F', '-m', '40', ...each, '--', file] : ['grep', '-a', '-h', '-F', '-m', '40', ...each, '--', file]
+  // Claude Code also records tool results and notices as user lines, so the first typed prompt can come late; reading
+  // stops at it, and the cap only bounds a session that has none.
+  const argv = tool === 'rg' ? ['rg', '--no-config', '-a', '--no-filename', '--no-line-number', '-F', '-m', '1000', ...each, '--', file] : ['grep', '-a', '-h', '-F', '-m', '1000', ...each, '--', file]
   const found: Head = {}
   await eachLine($, argv, line => {
     if (format === 'codex') found.cwd ??= codexFolder(line)
@@ -233,6 +243,17 @@ async function head($: EngineInterface, tool: Searcher, file: string, format: Fo
     if (found.title && (format !== 'codex' || found.cwd)) return false
   }).catch(() => undefined)
   return found
+}
+
+/** The first line of a transcript, or '' when it has none. */
+async function transcriptFirstLine($: EngineInterface, tool: Searcher, file: string): Promise<string> {
+  let first = ''
+  const argv = tool === 'rg' ? ['rg', '--no-config', '-a', '--no-filename', '--no-line-number', '-m', '1', '', '--', file] : ['grep', '-a', '-h', '-m', '1', '', '--', file]
+  await eachLine($, argv, line => {
+    first = line
+    return false
+  })
+  return first
 }
 
 /** The transcript files of the session whose id starts with `id`, outside the subagents folders. */
@@ -268,7 +289,10 @@ async function readSession($: EngineInterface, input: Record<string, unknown>, e
   const format = formatOf(file)
   // Only Claude Code keeps subagents in a folder beside the session.
   const paths = format === 'claude' ? [file, `${file.replace(/\.jsonl$/, '')}/subagents`] : [file]
-  const head = `Session ${names[0]}${format === 'claude' ? '' : ` (${FORMAT_NAMES[format]})`} · ${file}`
+  // A Codex subagent's rollout says so on its first line; its records do not, so the header does.
+  const spawned = format === 'codex' && (await transcriptFirstLine($, tool, file).then(isCodexSubagentMeta, () => false))
+  const kind = format === 'claude' ? '' : ` (${FORMAT_NAMES[format]}${spawned ? ' subagent' : ''})`
+  const head = `Session ${names[0]}${kind} · ${file}`
 
   if (!around) {
     const lines: { number: number; text: string }[] = []
@@ -302,7 +326,7 @@ async function readSession($: EngineInterface, input: Record<string, unknown>, e
     lines ??= await linesFromStart($, tool, file, spot.line, contextLines)
     const shown = nearby(lines, spot.line, count, true, format)
     if (!shown.length) throw new Error(`line ${spot.line} of session ${names[0]} shows no message; pass a line from a search_sessions snippet`)
-    const where = chosen === file ? head : `Session ${names[0]}${format === 'claude' ? '' : ` (${FORMAT_NAMES[format]})`} · ${chosen}`
+    const where = chosen === file ? head : `Session ${names[0]}${kind} · ${chosen}`
     return [`${where} · around line ${spot.line}`, ...shown].join('\n')
   }
   const needles = anchorNeedles(spot.time ?? around, format)

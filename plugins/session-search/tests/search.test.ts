@@ -27,6 +27,8 @@ import {
   titleOf,
   typedText,
   USER_SHELL_NAME,
+  CODEX_SUBAGENT_NEEDLE,
+  isCodexSubagentMeta,
   type Query,
   type SessionHit,
 } from '../hooks/search'
@@ -86,6 +88,41 @@ test('sessions hold every term somewhere, tool results only when asked, never th
   const withResults = new Map<string, SessionHit>()
   collect(withResults, '/r/p/s3.jsonl', user([{ type: 'tool_result', content: 'nftables port 22' }], { sessionId: 's3' }), options('nftables port', { includeResults: true }))
   expect(ranked(withResults, opts.query).map(session => session.id)).toEqual(['s3'])
+})
+
+test('sessions whose own prompts hold more of the query come first, then the newest', () => {
+  const sessions = new Map<string, SessionHit>()
+  const opts = options('banked reset')
+  const at = (sessionId: string, timestamp: string) => ({ sessionId, timestamp })
+  // Newer sessions where only answers, a subagent or a plugin's notice say it; an older one where the user asked.
+  collect(sessions, '/r/p/old.jsonl', user('how many banked resets do I have?', at('old', '2026-11-01T00:00:00Z')), opts)
+  collect(sessions, '/r/p/half.jsonl', user('when is the reset?', at('half', '2026-11-02T00:00:00Z')), opts)
+  collect(sessions, '/r/p/half.jsonl', assistant([{ type: 'text', text: 'One banked reset left.' }], at('half', '2026-11-02T00:01:00Z')), opts)
+  collect(sessions, '/r/p/answer.jsonl', assistant([{ type: 'text', text: 'Weekly 80%, 1 banked reset.' }], at('answer', '2026-11-20T00:00:00Z')), opts)
+  collect(sessions, '/r/p/sub.jsonl', user('check the banked reset', { ...at('sub', '2026-11-21T00:00:00Z'), isSidechain: true }), opts)
+  collect(sessions, '/r/p/plugin.jsonl', user('Compacted: you asked about the banked reset', { ...at('plugin', '2026-11-22T00:00:00Z'), origin: { kind: 'plugin', name: 'x' } }), opts)
+  collect(sessions, '/r/p/report.jsonl', user('Delegated task node:delegated-task:abc (quota) [completed]: banked reset unused', at('report', '2026-11-23T00:00:00Z')), opts)
+  collect(sessions, '/r/p/typed.jsonl', user('and the banked reset?', { ...at('typed', '2026-11-19T00:00:00Z'), origin: { kind: 'human' } }), opts)
+  expect(ranked(sessions, opts.query).map(session => session.id)).toEqual(['typed', 'old', 'half', 'report', 'plugin', 'sub', 'answer'])
+  // A prompt's snippet is kept over another with as many terms, so it shows why the session ranks where it does.
+  const many = new Map<string, SessionHit>()
+  for (const [index, text] of ['banked reset one', 'banked reset two', 'banked reset three'].entries()) collect(many, '/r/p/s.jsonl', assistant([{ type: 'text', text }], at('s', `2026-11-0${index + 1}T00:00:00Z`)), opts)
+  collect(many, '/r/p/s.jsonl', user('my banked reset', at('s', '2026-11-05T00:00:00Z')), opts)
+  // It replaces the latest of the equally weak, so the earliest stay.
+  expect(many.get('s')?.snippets.map(snip => snip.text)).toEqual(['banked reset one', 'banked reset two', 'my banked reset'])
+})
+
+test('messages a program sent in the user\'s place are notices, not prompts or titles', () => {
+  expect(parseRecord(user('Compacted by a plugin', { origin: { kind: 'plugin', name: 'x' } }))?.entries).toEqual([{ role: 'user', text: 'Compacted by a plugin', notice: true }])
+  expect(parseRecord(user('<task-notification>done</task-notification>', { origin: { kind: 'task-notification' } }))?.entries[0]?.notice).toBe(true)
+  expect(parseRecord(user('yes', { origin: { kind: 'human' } }))?.entries).toEqual([{ role: 'user', text: 'yes' }])
+  // Older Claude Code versions write no origin at all; those stay prompts.
+  expect(parseRecord(user('yes'))?.entries).toEqual([{ role: 'user', text: 'yes' }])
+  expect(parseRecord(codexText('user', 'Delegated task node:delegated-task:x (review) [completed]: fine'), 'codex')?.entries[0]?.notice).toBe(true)
+  expect(parseRecord(user('Context handoff (delta_since_target_last_seen): what changed'))?.isMeta).toBe(true)
+  const notice = user('Compacted by a plugin', { origin: { kind: 'plugin', name: 'x' } })
+  expect(titleFrom([notice, user('open the port')])).toBe('open the port')
+  expect(renderRecord(parseRecord(notice)!)).toBe('[2026-11-08T10:00:00.000Z notice] Compacted by a plugin')
 })
 
 test('text Claude Code wrote into the user turn is not searched', () => {
@@ -306,13 +343,14 @@ test('Codex and Antigravity sessions are found and labelled, without the text T3
   collect(sessions, agFile, ag({ type: 'USER_INPUT', content: wrapped }), options('game port'))
   collect(sessions, codexFile, codexText('assistant', 'Opened the game port in nftables.'), options('game port'))
   const found = ranked(sessions, query('game port'))
+  // The Antigravity session asked for it in a prompt, so it comes before the newer Codex one that only answered.
   expect(found.map(session => [session.id, session.format, session.cwd])).toEqual([
-    [CODEX_ID, 'codex', ''],
     [AG_ID, 'antigravity', ''],
+    [CODEX_ID, 'codex', ''],
   ])
   const text = renderResults(found.map(session => ({ session })), 2, query('game port'), { ms: 5, includeResults: false, tool: 'rg', problems: [] })
-  expect(text).toContain(`1. ${CODEX_ID} · Codex · 2026-11-26`)
-  expect(text).toContain(`2. ${AG_ID} · Antigravity · 2026-11-19 · unknown folder`)
+  expect(text).toContain(`1. ${AG_ID} · Antigravity · 2026-11-19 · unknown folder`)
+  expect(text).toContain(`2. ${CODEX_ID} · Codex · 2026-11-26`)
   expect(titleFrom([ag({ type: 'USER_INPUT', content: wrapped })], 'antigravity')).toBe('open the game port')
   // In Antigravity, T3's note on who sent the message comes after the wrapper tags.
   const relayed = wrapped.replace('<user_request>\n', '<user_request>\n[T3 Code: the agent in T3 thread "x" sent this message, not the user.]\n\n')
@@ -520,4 +558,52 @@ test('a title says when T3 Code relayed it', () => {
   collect(sessions, codexFile, codexText('assistant', 'diff reviewed'), options('diff'))
   const shown = ranked(sessions, query('diff')).map(session => ({ session, title: 'Review the diff', relayed: true }))
   expect(renderResults(shown, 1, query('diff'), { ms: 5, includeResults: false, tool: 'rg', problems: [] })).toContain('   Title (relayed by T3 Code): Review the diff')
+})
+
+test('T3 Code\'s restart note is a notice, and a message it held back is classified on its own', () => {
+  const note = 'Note: the T3 server restarted, and this background work was cancelled before it finished. Resume what you need:\n- shell: Run tests (id b1)\n'
+  expect(parseRecord(user(`${note}\nContinue where you left off.`))?.entries[0]?.notice).toBe(true)
+  expect(parseRecord(user(`${note}\nUser message:\nopen the port`))?.entries).toEqual([{ role: 'user', text: 'open the port' }])
+  expect(parseRecord(user(`${note}\nUser message:\nDelegated task node:delegated-task:x (review) [completed]: ok`))?.entries[0]).toMatchObject({ text: 'Delegated task node:delegated-task:x (review) [completed]: ok', notice: true })
+})
+
+test('a command run with ! in Claude Code is a tool call, and its output a result', () => {
+  expect(parseRecord(user('<bash-input>git status</bash-input>'))?.entries).toEqual([{ role: 'tool', name: USER_SHELL_NAME, text: 'git status', summary: 'git status' }])
+  expect(parseRecord(user('<bash-stdout></bash-stdout><bash-stderr>Error: no repo</bash-stderr>'))?.entries).toEqual([{ role: 'result', text: 'Error: no repo' }])
+  const sessions = new Map<string, SessionHit>()
+  collect(sessions, '/r/p/s1.jsonl', user('<bash-stdout></bash-stdout><bash-stderr>Error: no repo</bash-stderr>'), options('error'))
+  expect(sessions.size).toBe(0)
+})
+
+test('a Codex subagent\'s turns do not rank as the user\'s prompts', () => {
+  const meta = JSON.stringify({ timestamp: '2026-11-26T03:12:44.000Z', type: 'session_meta', payload: { id: CODEX_ID, cwd: '/w', source: { subagent: { thread_spawn: { parent_thread_id: 'p', depth: 1 } } } } })
+  const sessions = new Map<string, SessionHit>()
+  collect(sessions, codexFile, meta, options('discord'))
+  collect(sessions, codexFile, codexText('user', 'fix the discord alert'), options('discord'))
+  collect(sessions, '/r/p/s1.jsonl', user('discord?', { timestamp: '2026-11-01T00:00:00Z' }), options('discord'))
+  expect(ranked(sessions, query('discord')).map(session => session.id)).toEqual(['s1', CODEX_ID])
+  expect(sessions.get(CODEX_ID)?.snippets[0]?.isSidechain).toBe(true)
+  // The marker line alone is no hit.
+  const none = new Map<string, SessionHit>()
+  collect(none, codexFile, meta, options('discord'))
+  expect(ranked(none, query('discord'))).toEqual([])
+  // A copy under another root that holds only the marker does not become the session's file.
+  const copies = new Map<string, SessionHit>()
+  const copy = `/archive${codexFile}`
+  collect(copies, codexFile, meta, options('discord'))
+  collect(copies, copy, meta, options('discord'))
+  collect(copies, copy, codexText('user', 'fix the discord alert'), options('discord'))
+  expect(copies.get(CODEX_ID)).toMatchObject({ file: copy, isSubagent: true })
+  // Codex's own helpers, such as its approval guardian, are subagents too; a plain session is not.
+  const guardian = JSON.stringify({ type: 'session_meta', payload: { id: CODEX_ID, source: { subagent: { other: 'guardian' } } } })
+  expect([meta, guardian].every(line => line.includes(CODEX_SUBAGENT_NEEDLE) && isCodexSubagentMeta(line))).toBe(true)
+  expect(isCodexSubagentMeta(JSON.stringify({ type: 'session_meta', payload: { id: CODEX_ID, source: 'vscode' } }))).toBe(false)
+})
+
+test('snippets keep the strongest, and the earliest among equals, in the order they came', () => {
+  const sessions = new Map<string, SessionHit>()
+  const opts = options('alpha beta gamma')
+  const texts = ['alpha 1', 'alpha 2', 'alpha 3', 'alpha beta 4', 'alpha beta 5', 'alpha beta 6', 'alpha beta gamma 7']
+  for (const [index, text] of texts.entries()) collect(sessions, '/r/p/s.jsonl', assistant([{ type: 'text', text }], { sessionId: 's' }), opts, index + 1)
+  expect(sessions.get('s')?.snippets.map(snip => snip.line)).toEqual([4, 5, 7])
 })
