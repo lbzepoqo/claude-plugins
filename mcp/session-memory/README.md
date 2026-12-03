@@ -8,7 +8,7 @@ Local 3-tier SQLite + FTS5 agent memory engine over your immutable Claude Code, 
 - **L1 (Index + Information Scent):** Disposable local SQLite database (`~/.cache/session-memory/index.sqlite`) built incrementally by `(path, mtime, byte_offset)` using `bun:sqlite` with Porter-stemmed BM25 FTS5 (`events_fts`, `sessions_fts`) and a zero-LLM `sessions` metadata table (`title`, `last_prompt`, `project`, `files_touched`, `tools_used`, `commands_sample`, `error_count`).
 - **L2 (Immutable Event Log):** The raw `.jsonl` transcripts on disk (live folders + `D:\agent-logs`), never modified. Deleting the SQLite DB and running `bun run index` reproduces the index identically.
 
-Reuses `plugins/session-search/hooks/search.ts` for Claude/Codex/Antigravity parsing and `plugins/session-search/hooks/redact.ts` so every indexed row, SQL result, and raw-log read is scrubbed with `secret-guard` patterns.
+Parses Claude/Codex/Antigravity transcripts with `src/transcripts.ts` (moved from the retired session-search plugin) and scrubs every indexed row, SQL result, and raw-log read with `src/redact.ts`, a copy of `secret-guard`'s patterns.
 
 ## Tools
 

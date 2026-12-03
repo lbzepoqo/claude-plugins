@@ -11,8 +11,8 @@ import {
   parseSince,
   renderLine,
   type Format,
-} from '../../../plugins/session-search/hooks/search'
-import { scrub } from '../../../plugins/session-search/hooks/redact'
+} from './transcripts'
+import { scrub } from './redact'
 import { scrubAndClip, scrubJsonLine } from './indexer'
 import { defaultSources, isPathContainedInSources, type SourceSpec } from './sources'
 

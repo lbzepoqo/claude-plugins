@@ -1,7 +1,7 @@
 import { accessSync, constants, existsSync, readdirSync, realpathSync, statSync } from 'fs'
 import { join, sep } from 'path'
 import { homedir } from 'os'
-import { formatOf, mainTranscript, sessionIdFromPath, type Format } from '../../../plugins/session-search/hooks/search'
+import { formatOf, mainTranscript, sessionIdFromPath, type Format } from './transcripts'
 
 export type SourceSpec = {
   root: string

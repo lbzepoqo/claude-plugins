@@ -1,6 +1,6 @@
-// Copied from plugins/secret-guard/hooks/register.ts (secret-guard 0.1.17, MIT, Mehmet Aras), not imported: an installed
-// plugin is cached in its own folder, so a path into another plugin does not resolve, and secret-guard exports `scrub`
-// from its hooks module, which also loads its shell parser. Keep in step with secret-guard when its rules change.
+// Copied from plugins/secret-guard/hooks/register.ts (secret-guard 0.1.17, MIT, Mehmet Aras), not imported: secret-guard
+// exports `scrub` from its hooks module, which also loads its shell parser. Keep in step with secret-guard when its
+// rules change.
 
 // Derived from gitleaks' default rules, loosened where key formats change.
 const SECRET_RULES: readonly [string, RegExp][] = [

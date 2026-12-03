@@ -8,8 +8,8 @@ import {
   searchable,
   titleOf,
   type Format,
-} from '../../../plugins/session-search/hooks/search'
-import { scrub } from '../../../plugins/session-search/hooks/redact'
+} from './transcripts'
+import { scrub } from './redact'
 import { defaultSources, discoverFiles, type DiscoveredFile, type SourceSpec } from './sources'
 
 const READ_CHUNK = 1024 * 1024 // 1 MiB streaming chunks

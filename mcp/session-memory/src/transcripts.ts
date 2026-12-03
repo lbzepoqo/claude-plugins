@@ -1,59 +1,7 @@
-// The parts of session-search that need no engine: the query, the transcript records, snippets, grouping and the text
-// the model reads. register.ts streams the lines in through ripgrep or grep.
+// Reads Claude Code, Codex and Antigravity transcripts one line at a time: each record's messages, tool calls and
+// output without the text a harness adds, plus the titles and the rendering read_session shows. Moved here from the
+// session-search plugin, which this server replaced.
 import { scrub } from './redact'
-
-export type Query = {
-  /** The query as shown back to the model. */
-  label: string
-  /** Lowercased terms; every one must occur somewhere in a session. Empty for a regex. */
-  terms: string[]
-  regex?: RegExp
-  /** What the line prefilter looks for in the raw JSON line: any of `patterns`, literal when `fixed`. */
-  prefilter: { fixed: boolean; patterns: string[] }
-}
-
-/** The term as it is spelled inside a JSON string, so the prefilter finds `"quoted"` or `C:\path` in the raw line. */
-export const jsonEscape = (text: string) => JSON.stringify(text).slice(1, -1)
-
-/**
- * Each spelling of the text in a raw line: inside a JSON string, and inside a JSON string that is itself in a JSON
- * string, as Codex keeps a tool call's arguments (`C:\path` is `C:\\\\path` there).
- */
-export const rawSpellings = (text: string): string[] => [...new Set([jsonEscape(text), jsonEscape(jsonEscape(text))])]
-
-/**
- * A phrase as it is in a Codex command kept as a list of words (`["bash","-lc","ls -la"]`), which is shown joined with
- * spaces. A phrase that spans list items holds at least one pair of neighbouring words with the list's `","` (or
- * `", "`, as some rollouts write it) between them, so two spellings per pair find every such line for the full check
- * on the parsed text; one within a single item is found by its plain spelling. Only in the arguments' JSON inside a
- * JSON string, the one place such lists are.
- */
-export const argvSpellings = (phrase: string): string[] => {
-  const words = phrase.split(' ')
-  const spellings: string[] = []
-  for (let index = 0; index + 1 < words.length; index++) {
-    for (const boundary of ['","', '", "']) spellings.push(jsonEscape(`${jsonEscape(words[index]!)}${boundary}${jsonEscape(words[index + 1]!)}`))
-  }
-  return spellings
-}
-
-/** Terms (a "quoted phrase" is one term), or `/regex/`. Returns an error text when the query is unusable. */
-export const parseQuery = (raw: unknown): Query | string => {
-  const text = typeof raw === 'string' ? raw.trim() : ''
-  if (!text) return 'query is empty'
-  // `/x/` is a regex only without another unescaped slash inside: `/etc/nginx/` is a path, searched as a word.
-  const slashed = /^\/((?:[^/\\]|\\.)+)\/$/s.exec(text)
-  if (slashed?.[1]) {
-    try {
-      return { label: text, terms: [], regex: new RegExp(slashed[1], 'i'), prefilter: { fixed: false, patterns: [slashed[1]] } }
-    } catch (error) {
-      return `not a valid regex: ${error instanceof Error ? error.message : String(error)}`
-    }
-  }
-  const terms = [...new Set([...text.matchAll(/"([^"]+)"|(\S+)/g)].map(match => (match[1] ?? match[2] ?? '').toLowerCase()).filter(Boolean))]
-  if (!terms.length) return 'query is empty'
-  return { label: text, terms, prefilter: { fixed: true, patterns: [...new Set(terms.flatMap(term => [...rawSpellings(term), ...argvSpellings(term)]))] } }
-}
 
 export type Entry = {
   /** `user` and `assistant` text, a `tool` call's input, a tool `result`. */
@@ -137,9 +85,6 @@ export const formatOf = (file: string): Format => {
 }
 
 export const FORMAT_NAMES: Record<Format, string> = { claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity' }
-
-/** The key a format's records keep their time under. */
-export const timeKey = (format: Format) => (format === 'antigravity' ? 'created_at' : 'timestamp')
 
 const parseJson = (text: string): unknown => {
   try {
@@ -354,83 +299,7 @@ export const codexFileTime = (file: string): string => {
 export const searchable = (record: TranscriptRecord, includeResults: boolean): Entry[] =>
   record.entries.filter(entry => (entry.role === 'result' ? includeResults : !(record.isMeta && entry.role === 'user')) && entry.text.trim())
 
-/** Where the query occurs in the text: the position and length of each term found, or of the first regex match. */
-export const findIn = (text: string, query: Query): { index: number; length: number; terms: number } | undefined => {
-  if (query.regex) {
-    const match = query.regex.exec(text)
-    return match ? { index: match.index, length: match[0].length, terms: 1 } : undefined
-  }
-  const lower = text.toLowerCase()
-  let first: { index: number; length: number } | undefined
-  let count = 0
-  for (const term of query.terms) {
-    const index = lower.indexOf(term)
-    if (index < 0) continue
-    count++
-    if (!first) first = { index, length: term.length }
-  }
-  return first ? { ...first, terms: count } : undefined
-}
-
-/** The terms of the query the text contains, for the every-term-in-the-session rule. */
-export const termsIn = (text: string, query: Query): string[] => {
-  if (query.regex) return query.regex.test(text) ? [query.label] : []
-  const lower = text.toLowerCase()
-  return query.terms.filter(term => lower.includes(term))
-}
-
 const flatten = (text: string) => text.replace(/\s+/g, ' ').trim()
-
-/** How far past the snippet's edges the text is scrubbed: longer than any secret the rules know. */
-const SCRUB_MARGIN = 2000
-
-/**
- * About `width` characters around the first match, secrets hidden. The text is scrubbed before it is cut, so a key cut
- * in half at the edge cannot slip past the rules; only a window of SCRUB_MARGIN around the match, since a tool result
- * can be megabytes. Undefined when the match was itself a secret.
- */
-export const snippet = (text: string, query: Query, width = 200): string | undefined => {
-  const raw = findIn(text, query)
-  if (!raw) return undefined
-  const from = Math.max(0, raw.index - SCRUB_MARGIN)
-  const to = Math.min(text.length, raw.index + raw.length + SCRUB_MARGIN)
-  // A window that starts mid-line would hide a .env line's start from its rule; widen it to whole lines.
-  const lineStart = from > 0 ? text.lastIndexOf('\n', from) + 1 : 0
-  const lineEnd = to < text.length ? (text.indexOf('\n', to) + 1 || text.length) : text.length
-  const clean = scrub(text.slice(lineStart, lineEnd))
-  const found = findIn(clean, query)
-  if (!found) return undefined
-  // A regex such as /a.*b/ can match thousands of characters: show the match's two ends, not all of it.
-  if (found.length > width) {
-    const half = Math.floor(width / 2)
-    const head = clean.slice(found.index, found.index + half)
-    const tail = clean.slice(found.index + found.length - half, found.index + found.length)
-    const isCutBefore = found.index > 0 || lineStart > 0
-    const isCutAfter = found.index + found.length < clean.length || lineEnd < text.length
-    return `${isCutBefore ? '…' : ''}${flatten(head)}…${flatten(tail)}${isCutAfter ? '…' : ''}`
-  }
-  const room = Math.max(0, width - found.length)
-  let start = Math.max(0, found.index - Math.floor(room / 2))
-  const end = Math.min(clean.length, start + Math.max(width, found.length))
-  start = Math.max(0, Math.min(start, end - width))
-  const isCutBefore = start > 0 || lineStart > 0
-  const isCutAfter = end < clean.length || lineEnd < text.length
-  return `${isCutBefore ? '…' : ''}${flatten(clean.slice(start, end))}${isCutAfter ? '…' : ''}`
-}
-
-/** Normalized for comparing paths from either OS: forward slashes, no trailing slash, lowercase. */
-const normalPath = (path: string) => path.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
-
-/** A path with a separator matches a cwd it is a prefix of; a bare name matches any cwd containing it. */
-export const matchesProject = (cwd: string, project: string | undefined): boolean => {
-  if (!project?.trim()) return true
-  // An unknown folder is in no project, not even `/`.
-  if (!cwd.trim()) return false
-  const wanted = normalPath(project.trim())
-  const actual = normalPath(cwd)
-  if (!/[\\/]/.test(project)) return actual.includes(wanted)
-  return actual === wanted || actual.startsWith(`${wanted}/`)
-}
 
 /** `since` as epoch milliseconds: an ISO date or time, or `<n>d` / `<n>h` before now. Undefined when absent; NaN when unreadable. */
 export const parseSince = (since: unknown, now: number): number | undefined => {
@@ -440,173 +309,10 @@ export const parseSince = (since: unknown, now: number): number | undefined => {
   return Date.parse(since.trim())
 }
 
-export type Snip = {
-  timestamp: string
-  /** The line in the session's own transcript; absent for a subagent's, which read_session finds by time. */
-  line?: number
-  role: Entry['role']
-  name?: string
-  relayed?: boolean
-  notice?: boolean
-  isSidechain: boolean
-  text: string
-  score: number
-}
-
-export type SessionHit = {
-  id: string
-  format: Format
-  /** The transcript the first hit came from; a subagent's leads to its session's own file. */
-  file: string
-  cwd: string
-  first: string
-  last: string
-  hits: number
-  terms: Set<string>
-  /** The terms found in the session's own prompts: a user turn, typed or relayed, not a notice or a subagent's. */
-  promptTerms: Set<string>
-  /** A Codex rollout of a subagent another agent spawned: its user turns are that agent's, so none counts as a prompt. */
-  isSubagent?: boolean
-  snippets: Snip[]
-}
-
-export type SearchOptions = { query: Query; project?: string; since?: number; includeResults: boolean; exclude: string }
-
 /** The session's own transcript for a subagent's file: `<dir>/<session>/subagents/agent-x.jsonl` → `<dir>/<session>.jsonl`. */
 export const mainTranscript = (file: string): string => {
   const match = /^(.*)[\\/]([^\\/]+)[\\/]subagents[\\/][^\\/]+$/.exec(file)
   return match ? `${match[1]}${file.includes('\\') && !file.includes('/') ? '\\' : '/'}${match[2]}.jsonl` : file
-}
-
-const MAX_SNIPPETS = 3
-
-/**
- * Text only the `session_meta` line of a Codex subagent's rollout holds, whether another agent spawned it (`thread_spawn`)
- * or Codex runs it itself (`other`, such as its approval `guardian`); the prefilter looks for it as well as the query.
- */
-export const CODEX_SUBAGENT_NEEDLE = '"source":{"subagent"'
-
-/** Whether a Codex line is the `session_meta` of a subagent's rollout. */
-export const isCodexSubagentMeta = (line: string): boolean => {
-  if (!line.includes(CODEX_SUBAGENT_NEEDLE)) return false
-  const parsed = parseJson(line) as { type?: unknown; payload?: { source?: unknown } } | undefined
-  const source = parsed?.type === 'session_meta' ? parsed.payload?.source : undefined
-  return typeof source === 'object' && source !== null && 'subagent' in source
-}
-
-/** Per search, the Codex rollouts whose `session_meta` says another agent spawned them: by file, since a copy may differ. */
-const subagentFiles = new WeakMap<Map<string, SessionHit>, Set<string>>()
-
-const newHit = (id: string, format: Format, file: string, cwd: string, when: string): SessionHit => ({
-  id,
-  format,
-  file: mainTranscript(file),
-  cwd,
-  first: when,
-  last: when,
-  hits: 0,
-  terms: new Set(),
-  promptTerms: new Set(),
-  snippets: [],
-})
-
-/** Adds one prefiltered line, the `number`th of its file, to the sessions found so far. */
-export const collect = (sessions: Map<string, SessionHit>, file: string, line: string, options: SearchOptions, number?: number): void => {
-  const format = formatOf(file)
-  if (format === 'codex' && isCodexSubagentMeta(line)) {
-    // The first line of the rollout, so it comes before the lines of that file that match.
-    let files = subagentFiles.get(sessions)
-    if (!files) subagentFiles.set(sessions, (files = new Set()))
-    files.add(file)
-    return
-  }
-  const isSubagentFile = format === 'codex' && subagentFiles.get(sessions)?.has(file) === true
-  const record = parseRecord(line, format)
-  if (!record) return
-  const id = record.sessionId || sessionIdFromPath(file)
-  if (id === options.exclude) return
-  // Codex and Antigravity lines carry no folder; byFolder filters those sessions once their folder is known.
-  if (format === 'claude' && !matchesProject(record.cwd, options.project)) return
-  // Older Codex records carry no time: the session's dates come from its file name, and its snippets show no time.
-  const isUntimed = !record.timestamp && format === 'codex'
-  const when = isUntimed ? codexFileTime(file) : record.timestamp
-  if (options.since !== undefined) {
-    // A local time is at most 12 hours behind UTC: keep every session that may have run after `since`.
-    const instant = isUntimed ? Date.parse(`${when}Z`) + 12 * 3_600_000 : Date.parse(when)
-    if (!(instant >= options.since)) return
-  }
-  for (const entry of searchable(record, options.includeResults)) {
-    const found = termsIn(entry.text, options.query)
-    if (!found.length) continue
-    let session = sessions.get(id)
-    if (!session) sessions.set(id, (session = newHit(id, format, file, record.cwd, when)))
-    session.hits++
-    if (isSubagentFile) session.isSubagent = true
-    const isSidechain = record.isSidechain || isSubagentFile
-    const isPrompt = entry.role === 'user' && !entry.notice && !isSidechain
-    for (const term of found) {
-      session.terms.add(term)
-      if (isPrompt) session.promptTerms.add(term)
-    }
-    if (when && (!session.first || when < session.first)) session.first = when
-    if (when > session.last) session.last = when
-    if (!record.isSidechain && session.cwd !== record.cwd && record.cwd) session.cwd = record.cwd
-    // Keep the snippets that show the most terms, a prompt's before others with as many (it is why the session ranks
-    // where it does), the earliest first among equals: a stronger one drops the latest of the weakest. The list stays in
-    // the order the hits came, so the last of the equally weak is the latest.
-    const score = found.length + (isPrompt ? 0.5 : 0)
-    const weakest = session.snippets.reduce<number>((low, snip, index) => (low < 0 || snip.score <= session.snippets[low]!.score ? index : low), -1)
-    if (session.snippets.length < MAX_SNIPPETS || (weakest >= 0 && score > session.snippets[weakest]!.score)) {
-      const text = snippet(entry.text, options.query)
-      if (text === undefined) continue
-      const isOwn = mainTranscript(file) === file
-      const snip: Snip = { timestamp: record.timestamp, line: isOwn ? number : undefined, role: entry.role, name: entry.name, relayed: entry.relayed, notice: entry.notice, isSidechain, text, score }
-      if (session.snippets.length >= MAX_SNIPPETS) session.snippets.splice(weakest, 1)
-      session.snippets.push(snip)
-    }
-  }
-}
-
-/**
- * The sessions that hold every term: first those whose own prompts hold the most terms, then the newest activity. A word
- * that hooks or habits put into many answers (a quota note, say) would otherwise bury the one session that asked about it.
- */
-export const ranked = (sessions: Map<string, SessionHit>, query: Query): SessionHit[] => {
-  const needed = query.regex ? 1 : query.terms.length
-  return [...sessions.values()]
-    .filter(session => session.terms.size >= needed)
-    .sort((a, b) => promptCount(b) - promptCount(a) || (a.last < b.last ? 1 : a.last > b.last ? -1 : b.hits - a.hits))
-}
-
-const promptCount = (session: SessionHit) => (session.isSubagent ? 0 : session.promptTerms.size)
-
-/** The sessions whose folder is within `project`; one whose folder is unknown (Antigravity records none) is left out. */
-export const byFolder = (sessions: SessionHit[], project: string | undefined): SessionHit[] =>
-  project?.trim() ? sessions.filter(session => matchesProject(session.cwd, project)) : sessions
-
-/** A session's first typed prompt, whether T3 Code relayed it, and for Codex its folder: what the head of its transcript says. */
-export type Head = { title?: string; relayed?: boolean; cwd?: string }
-
-/** `each` over the sessions, 8 at a time: up to 50 children at once over a network share would crowd it. */
-const inBatches = async <T>(sessions: SessionHit[], each: (session: SessionHit) => Promise<T>): Promise<T[]> => {
-  const done: T[] = []
-  for (let start = 0; start < sessions.length; start += 8) done.push(...(await Promise.all(sessions.slice(start, start + 8).map(each))))
-  return done
-}
-
-/**
- * The sessions to show, with titles, and how many match. Codex keeps a session's folder only in its first lines: with a
- * project filter, every Codex session found is placed first; without one, only the shown sessions' heads are read.
- */
-export const pickShown = async (found: SessionHit[], project: string | undefined, limit: number, headOf: (session: SessionHit) => Promise<Head>) => {
-  if (project?.trim()) await inBatches(found.filter(session => session.format === 'codex' && !session.cwd), async session => void (session.cwd = (await headOf(session)).cwd ?? ''))
-  const all = byFolder(found, project)
-  const shown = await inBatches(all.slice(0, limit), async (session): Promise<Rendered> => {
-    const head = await headOf(session)
-    if (!session.cwd && head.cwd) session.cwd = head.cwd
-    return { session, title: head.title, relayed: head.relayed }
-  })
-  return { shown, total: all.length }
 }
 
 /**
@@ -640,9 +346,6 @@ export const titleOf = (lines: Iterable<string>, format: Format = 'claude'): { t
   return undefined
 }
 
-/** The first prompt the user typed, from the head of a transcript. */
-export const titleFrom = (lines: Iterable<string>, format: Format = 'claude'): string | undefined => titleOf(lines, format)?.text
-
 const cut = (text: string, length: number) => (text.length > length ? `${text.slice(0, length - 1)}…` : text)
 
 /** How read_session and the snippets name a prompt T3 Code relayed from another agent or a scheduled task. */
@@ -650,36 +353,6 @@ const RELAYED = 'relayed by T3 Code'
 
 /** How they name a user message that a program sent in the user's place. */
 const NOTICE = 'notice'
-
-const label = (snip: Snip) => `${snip.isSidechain ? 'subagent ' : ''}${snip.role === 'tool' ? `tool ${snip.name}` : snip.notice ? NOTICE : snip.relayed ? RELAYED : snip.role}`
-
-export type Rendered = { session: SessionHit; title?: string; relayed?: boolean }
-
-/** The tool's answer: one block per session, its id, dates, folder, title and snippets. */
-export const renderResults = (
-  shown: Rendered[],
-  total: number,
-  query: Query,
-  stats: { files?: number; ms: number; includeResults: boolean; tool: string; problems: string[] },
-): string => {
-  // rg counts the files it read; grep does not, and a second pass to count them costs as much as the search.
-  const scope = `${stats.files !== undefined ? `${stats.files} transcripts` : 'searched'} in ${(stats.ms / 1000).toFixed(1)} s with ${stats.tool}${stats.includeResults ? '' : ', tool results not searched'}`
-  const head = total
-    ? `${total} session${total === 1 ? '' : 's'} match ${query.label} (${scope})${total > shown.length ? `; shown: the ${shown.length} whose own prompts hold the most of the query, then the newest` : ''}.`
-    : `No session matches ${query.label} (${scope}).`
-  const blocks = shown.map(({ session, title, relayed }, index) => {
-    const dates = session.first.slice(0, 10) === session.last.slice(0, 10) ? session.first.slice(0, 10) : `${session.first.slice(0, 10)} to ${session.last.slice(0, 10)}`
-    const agent = session.format === 'claude' ? '' : ` · ${FORMAT_NAMES[session.format]}`
-    const lines = [`${index + 1}. ${session.id}${agent} · ${dates} · ${session.cwd || 'unknown folder'} · ${session.hits} match${session.hits === 1 ? '' : 'es'}`]
-    if (title) lines.push(`   Title${relayed ? ` (${RELAYED})` : ''}: ${cut(title, 120)}`)
-    const snippets = [...session.snippets].sort((a, b) => (a.timestamp !== b.timestamp ? (a.timestamp < b.timestamp ? -1 : 1) : (a.line ?? 0) - (b.line ?? 0)))
-    for (const snip of snippets) lines.push(`   [${[snip.timestamp, snip.line ? `L${snip.line}` : '', label(snip)].filter(Boolean).join(' ')}] ${snip.text}`)
-    return lines.join('\n')
-  })
-  const tail = stats.problems.length ? [`Not searched: ${stats.problems.join('; ')}`] : []
-  const hint = shown.length ? ['Read around a match with read_session: pass the id and, as around, what a snippet shows in brackets before its role (a time and L<line>, or either).'] : []
-  return [head, ...blocks, ...tail, ...hint].join('\n\n')
-}
 
 /**
  * The time and line a snippet shows in its brackets (`2026-11-25T01:01:20.123Z L45`), as read_session gets them back:
@@ -694,29 +367,6 @@ export const parseAround = (around: string): { time?: string; line?: number } =>
   const time = match?.[1]?.replace(' ', 'T')
   const line = match?.[2] ? Number(match[2]) : undefined
   return { ...(time ? { time } : {}), ...(line ? { line } : {}) }
-}
-
-/** How read_session finds its place: a timestamp's prefixes from exact to the day, or a snippet's text, longest first. */
-export const anchorNeedles = (around: string, format: Format = 'claude'): string[] => {
-  const text = around.trim()
-  if (/^\d{4}-\d{2}-\d{2}(?:[T ][\d:.]+Z?)?$/.test(text)) {
-    const iso = text.replace(' ', 'T')
-    return [...new Set([iso, iso.slice(0, 19), iso.slice(0, 16), iso.slice(0, 13), iso.slice(0, 10)])].filter(prefix => prefix.length >= 10).map(prefix => `"${timeKey(format)}":"${prefix}`)
-  }
-  // A snippet from search_sessions: its ellipses, folded spaces and redaction tags are not in the file, so use the longest
-  // plain piece, then shorter heads of it, then its tails: a command kept as a list of words (Codex) is joined with
-  // spaces for display, so only its last word, usually the script, is in the file as shown. Each as a JSON string holds
-  // it, as a JSON string inside one does (Codex tool arguments), and as it is when it was a tool input's JSON.
-  const pieces = text.split(/…|\[secret-guard: [\w-]+\]/).map(piece => piece.trim()).sort((a, b) => b.length - a.length)
-  const longest = pieces[0] ?? ''
-  const heads: string[] = []
-  const tails: string[] = []
-  for (let length = Math.min(longest.length, 80); length >= 12; length = Math.floor(length / 2)) {
-    heads.push(longest.slice(0, length).trim())
-    tails.push(longest.slice(-length).trim())
-  }
-  if (!heads.length && longest) heads.push(longest)
-  return [...new Set([...heads, ...tails].flatMap(piece => [...rawSpellings(piece), piece]))]
 }
 
 /** One record as read_session shows it, the way the continue-session skill does: its blocks joined, capped at `cap`. */
@@ -740,15 +390,6 @@ export const renderRecord = (record: TranscriptRecord, cap = 300): string | unde
 export const renderLine = (line: string, format: Format = 'claude'): string | undefined => {
   const record = parseRecord(line, format)
   return record ? renderRecord(record) : undefined
-}
-
-/** Lines with their numbers, from `rg`/`grep -n --null` output: `path\0N:line` for a match, `path\0N-line` for context. */
-export const parseNumbered = (raw: string): { file: string; number: number; isMatch: boolean; text: string } | undefined => {
-  const nul = raw.indexOf('\0')
-  if (nul < 0) return undefined
-  const match = /^(\d+)([:-])/.exec(raw.slice(nul + 1, nul + 13))
-  if (!match?.[1]) return undefined
-  return { file: raw.slice(0, nul), number: Number(match[1]), isMatch: match[2] === ':', text: raw.slice(nul + 1 + match[0].length) }
 }
 
 /**
