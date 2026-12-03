@@ -36,6 +36,14 @@ These run code inside Claude Code and change how a session behaves: when it comp
 | [plugin-updates](plugins/plugin-updates) | Tells you when installed plugins or copied skills fall behind upstream, without updating them | Status line, toast, `/plugin-updates` list | None |
 | [session-search](plugins/session-search) | Lets Claude search and read your past sessions' transcripts, with no index | `search_sessions` and `read_session` tools for the model | None |
 
+## MCP servers
+
+Local MCP servers shared across harnesses (Claude Code, Codex, Antigravity via T3 Code).
+
+| Server | What it does | Tools | Model calls |
+|---|---|---|---|
+| [session-memory](mcp/session-memory) | Incremental `bun:sqlite` + Porter FTS5 + structured `sessions` index over immutable Claude Code, Codex, and Antigravity transcripts across `pc-wsl`, `pc-windows`, and `squad-host` | `search_sessions`, read-only `query_memory` (SQL), `read_session` | None |
+
 ## Install
 
 ```sh

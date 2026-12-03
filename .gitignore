@@ -3,3 +3,6 @@
 
 # Eval run output
 plugins/*/evals/results/
+
+# Local JS/TS dependencies
+node_modules/

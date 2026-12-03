@@ -1,0 +1,17 @@
+{
+  "name": "session-memory-mcp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Local 3-tier SQLite + FTS5 agent memory engine and MCP server over immutable Claude Code, Codex, and Antigravity session transcripts",
+  "scripts": {
+    "start": "bun run src/server.ts",
+    "index": "bun run src/cli.ts index",
+    "stats": "bun run src/cli.ts stats",
+    "test": "bun test",
+    "typecheck": "bunx tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.5"
+  }
+}
