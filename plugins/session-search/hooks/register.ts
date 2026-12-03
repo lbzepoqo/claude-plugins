@@ -1,24 +1,31 @@
 import type { EngineInterface, Register } from 'claude-code'
 import {
   anchorNeedles,
+  codexFolder,
   collect,
+  FORMAT_NAMES,
+  formatOf,
+  parseAround,
   parseNumbered,
   parseQuery,
   parseSince,
   nearby,
+  pickShown,
   ranked,
   renderLine,
   renderResults,
   sessionIdFromPath,
-  titleFrom,
-  type Rendered,
+  timeKey,
+  titleOf,
+  type Format,
+  type Head,
   type SessionHit,
 } from './search'
 
 // Kept short: with `loadTools` on, both descriptions and schemas go with every request.
 export const SEARCH_DESCRIPTION =
-  'Searches past Claude Code sessions on this machine (not this one) by their transcripts. Query: words that must all occur in a session, a "quoted phrase", or /regex/. Lists matching sessions, newest first, with id, dates, folder, first prompt and snippets.'
-export const READ_DESCRIPTION = 'Shows the messages of a past session around a timestamp or snippet that search_sessions returned, 300 characters each.'
+  'Searches past agent sessions on this machine (Claude Code, Codex, Antigravity; not this one) by their transcripts. Query: words that must all occur in a session, a "quoted phrase", or /regex/. Lists matching sessions, newest first, with id, dates, folder, first prompt and snippets.'
+export const READ_DESCRIPTION = 'Shows the messages of a past session around a line, timestamp or snippet that search_sessions returned, 300 characters each.'
 
 const searchSchema = {
   type: 'object',
@@ -36,7 +43,7 @@ const readSchema = {
   type: 'object',
   properties: {
     id: { type: 'string', description: 'Session id' },
-    around: { type: 'string', description: 'Timestamp or snippet text; absent, the start' },
+    around: { type: 'string', description: "A snippet's bracketed time and L<line>, or its text; absent, the start" },
     count: { type: 'number', description: 'Messages before and after, default 5' },
   },
   required: ['id'],
@@ -55,22 +62,28 @@ export const rootsOption = (value: unknown): string[] =>
 type Searcher = 'rg' | 'grep'
 
 /**
- * The prefilter's command line: every line of every transcript holding any pattern, as `path\0line`. `-a` everywhere:
+ * The prefilter's command line: every line of every transcript holding any pattern, as `path\0N:line`. `-a` everywhere:
  * some transcripts hold bytes that make grep call them binary and print only "binary file matches".
  */
 export const prefilterArgv = (searcher: Searcher, fixed: boolean, patterns: string[], roots: string[]): string[] => {
   const each = patterns.flatMap(pattern => ['-e', pattern])
+  // Antigravity writes each transcript three times: transcript_full.jsonl, a shorter transcript.jsonl, and chunks/.
   return searcher === 'rg'
     ? // A regex: `--engine auto` switches to PCRE2 for lookaround and backreferences, as grep -P takes them.
-      ['rg', '--no-config', '-a', '--no-ignore', '--hidden', '--no-messages', '--stats', '--null', '--with-filename', '--no-line-number', '--no-heading', '--color', 'never', '-i', ...(fixed ? ['-F'] : ['--engine', 'auto']), '-g', '*.jsonl', ...each, '--', ...roots]
-    : ['grep', '-a', '-r', '-s', '-Z', '-H', '-i', fixed ? '-F' : '-P', '--include=*.jsonl', ...each, '--', ...roots]
+      ['rg', '--no-config', '-a', '--no-ignore', '--hidden', '--no-messages', '--stats', '--null', '--with-filename', '-n', '--no-heading', '--color', 'never', '-i', ...(fixed ? ['-F'] : ['--engine', 'auto']), '-g', '*.jsonl', '-g', '!**/.system_generated/logs/chunks/**', '-g', '!**/.system_generated/logs/transcript.jsonl', ...each, '--', ...roots]
+    : ['grep', '-a', '-r', '-s', '-Z', '-H', '-n', '-i', fixed ? '-F' : '-P', '--include=*.jsonl', '--exclude-dir=chunks', '--exclude=transcript.jsonl', ...each, '--', ...roots]
 }
 
-/** Numbered lines around the first line of each file holding the needle, as `path\0N:line` (match) or `path\0N-line`. */
-export const contextArgv = (searcher: Searcher, needle: string, lines: number, paths: string[]): string[] =>
-  searcher === 'rg'
-    ? ['rg', '--no-config', '-a', '--no-ignore', '--hidden', '--no-messages', '--null', '--with-filename', '-n', '--color', 'never', '-i', '-F', '-m', '1', '-C', String(lines), '-g', '*.jsonl', '-e', needle, '--', ...paths]
-    : ['grep', '-a', '-r', '-s', '-Z', '-H', '-n', '-i', '-F', '-m', '1', '-C', String(lines), '--include=*.jsonl', '-e', needle, '--', ...paths]
+/**
+ * Numbered lines around the first line of each file holding the needle, or around every such line when not `firstOnly`,
+ * as `path\0N:line` (match) or `path\0N-line`.
+ */
+export const contextArgv = (searcher: Searcher, needle: string, lines: number, paths: string[], firstOnly = true): string[] => {
+  const first = firstOnly ? ['-m', '1'] : []
+  return searcher === 'rg'
+    ? ['rg', '--no-config', '-a', '--no-ignore', '--hidden', '--no-messages', '--null', '--with-filename', '-n', '--color', 'never', '-i', '-F', ...first, '-C', String(lines), '-g', '*.jsonl', '-e', needle, '--', ...paths]
+    : ['grep', '-a', '-r', '-s', '-Z', '-H', '-n', '-i', '-F', ...first, '-C', String(lines), '--include=*.jsonl', '-e', needle, '--', ...paths]
+}
 
 let detected: Promise<Searcher | undefined> | undefined
 
@@ -128,17 +141,32 @@ const eachLine = async ($: EngineInterface, argv: string[], onLine: (line: strin
 
 const firstLine = (text: string) => text.trim().split('\n')[0]?.slice(0, 200) ?? ''
 
+/**
+ * Where this machine's agents keep their transcripts: Claude Code's projects folder, Codex's live and archived sessions,
+ * and Antigravity's brain folders under T3 Code and under Google's agy CLI.
+ */
+export const defaultRoots = (home: string | undefined, claudeConfigDir: string | undefined, codexHome: string | undefined): string[] => {
+  const claude = claudeConfigDir || (home ? `${home}/.claude` : undefined)
+  const codex = codexHome || (home ? `${home}/.codex` : undefined)
+  return [
+    ...(claude ? [`${claude}/projects`] : []),
+    ...(codex ? [`${codex}/sessions`, `${codex}/archived_sessions`] : []),
+    ...(home ? [`${home}/.t3/userdata/providers/antigravity`, `${home}/.gemini/antigravity-cli`] : []),
+  ]
+}
+
 async function transcriptRoots($: EngineInterface, extraRoots: string[]) {
   // The order of Node's os.homedir(): USERPROFILE exists only on Windows, where HOME is usually unset.
   const home = (await $.env.get('USERPROFILE')) || (await $.env.get('HOME'))
-  const configDir = (await $.env.get('CLAUDE_CONFIG_DIR')) || (home ? `${home}/.claude` : undefined)
-  const roots = [...(configDir ? [`${configDir}/projects`] : []), ...extraRoots]
+  const own = defaultRoots(home, await $.env.get('CLAUDE_CONFIG_DIR'), await $.env.get('CODEX_HOME'))
   const found: string[] = []
   const missing: string[] = []
-  for (const root of roots) {
+  for (const [index, root] of [...own, ...extraRoots].entries()) {
     // `$.fs` rejects a network path such as \\wsl.localhost\...; the search command reads it, so it stays in.
     const exists = await $.fs.exists(root).catch(() => true)
-    ;(exists ? found : missing).push(root)
+    // Another agent's folder that is missing means that agent is not used here: not worth a mention.
+    if (exists) found.push(root)
+    else if (index === 0 || index >= own.length) missing.push(root)
   }
   // With no root, rg and grep would search the working directory instead.
   if (!found.length) throw new Error(`no transcript folder found: ${missing.join(', ') || 'no home or CLAUDE_CONFIG_DIR'}`)
@@ -160,51 +188,67 @@ async function searchSessions($: EngineInterface, input: Record<string, unknown>
   const sessions = new Map<string, SessionHit>()
   let files: number | undefined
   const outcome = await eachLine($, prefilterArgv(tool, query.prefilter.fixed, query.prefilter.patterns, roots), line => {
-    const nul = line.indexOf('\0')
-    if (nul < 0) {
+    const found = parseNumbered(line)
+    if (!found) {
       const searched = /^(\d+) files searched$/.exec(line)
       if (searched) files = Number(searched[1])
       return
     }
-    collect(sessions, line.slice(0, nul), line.slice(nul + 1), options)
+    collect(sessions, found.file, found.text, options, found.number)
   })
   if (outcome.code === 2 && !sessions.size) {
     const reason = firstLine(outcome.stderr)
     if (!query.prefilter.fixed) throw new Error(`${tool} rejected the regex${reason ? `: ${reason}` : ''}`)
     if (reason) problems.push(reason)
   }
-  const all = ranked(sessions, query)
-  // Titles 8 at a time: up to 50 children at once over a network share would crowd it.
-  const shown: Rendered[] = []
-  for (let start = 0; start < Math.min(limit, all.length); start += 8) {
-    const batch = all.slice(start, Math.min(start + 8, limit))
-    shown.push(...(await Promise.all(batch.map(async session => ({ session, title: await title($, tool, session.file) })))))
+  const heads = new Map<string, Promise<Head>>()
+  const headOf = (session: SessionHit) => {
+    let found = heads.get(session.file)
+    if (!found) heads.set(session.file, (found = head($, tool, session.file, session.format)))
+    return found
   }
+  const { shown, total } = await pickShown(ranked(sessions, query), options.project, limit, headOf)
   const ms = (await $.clock.now()) - started
-  return renderResults(shown, all.length, query, { files, ms, includeResults, tool, problems })
+  return renderResults(shown, total, query, { files, ms, includeResults, tool, problems })
 }
 
-/** The session's first typed prompt, from the first user lines of its transcript. */
-async function title($: EngineInterface, tool: Searcher, file: string): Promise<string | undefined> {
-  const needle = '"type":"user"'
-  const argv = tool === 'rg' ? ['rg', '--no-config', '-a', '--no-filename', '--no-line-number', '-F', '-m', '40', '-e', needle, '--', file] : ['grep', '-a', '-h', '-F', '-m', '40', '-e', needle, '--', file]
-  let found: string | undefined
+/** What a format's first user lines look like, and for Codex the line that holds the folder. */
+const HEAD_NEEDLES: Record<Format, string[]> = {
+  claude: ['"type":"user"'],
+  codex: ['"type":"session_meta"', '"role":"user"'],
+  antigravity: ['"type":"USER_INPUT"'],
+}
+
+/** The session's first typed prompt, from the first user lines of its transcript, and a Codex session's folder. */
+async function head($: EngineInterface, tool: Searcher, file: string, format: Format): Promise<Head> {
+  const each = HEAD_NEEDLES[format].flatMap(needle => ['-e', needle])
+  const argv = tool === 'rg' ? ['rg', '--no-config', '-a', '--no-filename', '--no-line-number', '-F', '-m', '40', ...each, '--', file] : ['grep', '-a', '-h', '-F', '-m', '40', ...each, '--', file]
+  const found: Head = {}
   await eachLine($, argv, line => {
-    found = titleFrom([line])
-    if (found) return false
+    if (format === 'codex') found.cwd ??= codexFolder(line)
+    if (found.title === undefined) {
+      const title = titleOf([line], format)
+      if (title) Object.assign(found, { title: title.text }, title.relayed ? { relayed: true } : {})
+    }
+    if (found.title && (format !== 'codex' || found.cwd)) return false
   }).catch(() => undefined)
   return found
 }
 
-/** The transcript files whose name starts with the id, outside the subagents folders. */
+/** The transcript files of the session whose id starts with `id`, outside the subagents folders. */
 async function locate($: EngineInterface, tool: Searcher, id: string, roots: string[]): Promise<string[]> {
   const files: string[] = []
+  // Claude Code files are `<id>.jsonl` and Codex's end in `-<id>.jsonl`; Antigravity's id is a folder, so list those
+  // transcripts and match the folder here (grep's --include sees only file names).
   const argv =
     tool === 'rg'
-      ? ['rg', '--no-config', '--no-ignore', '--hidden', '--no-messages', '--files', '-g', `${id}*.jsonl`, '--', ...roots]
-      : ['grep', '-a', '-r', '-s', '-l', '-m', '1', `--include=${id}*.jsonl`, '-e', '', '--', ...roots]
+      ? ['rg', '--no-config', '--no-ignore', '--hidden', '--no-messages', '--files', '-g', `*${id}*.jsonl`, '-g', `**/${id}*/.system_generated/logs/transcript_full.jsonl`, '--', ...roots]
+      : ['grep', '-a', '-r', '-s', '-l', '-m', '1', `--include=*${id}*.jsonl`, '--include=transcript_full.jsonl', '-e', '', '--', ...roots]
+  const wanted = id.toLowerCase()
   await eachLine($, argv, line => {
-    if (line.trim() && !/[\\/]subagents[\\/]/.test(line)) files.push(line.trim())
+    const file = line.trim()
+    if (!file || /[\\/]subagents[\\/]/.test(file) || /[\\/]chunks[\\/]/.test(file)) return
+    if (sessionIdFromPath(file).toLowerCase().startsWith(wanted)) files.push(file)
   })
   return files
 }
@@ -221,8 +265,10 @@ async function readSession($: EngineInterface, input: Record<string, unknown>, e
   if (!files.length) throw new Error(`no transcript named ${id}*.jsonl under ${roots.join(', ')}`)
   if (names.length > 1) throw new Error(`the id matches ${names.length} sessions (${names.slice(0, 5).join(', ')}); give more of it`)
   const file = files[0]!
-  const subagents = `${file.replace(/\.jsonl$/, '')}/subagents`
-  const head = `Session ${names[0]} · ${file}`
+  const format = formatOf(file)
+  // Only Claude Code keeps subagents in a folder beside the session.
+  const paths = format === 'claude' ? [file, `${file.replace(/\.jsonl$/, '')}/subagents`] : [file]
+  const head = `Session ${names[0]}${format === 'claude' ? '' : ` (${FORMAT_NAMES[format]})`} · ${file}`
 
   if (!around) {
     const lines: { number: number; text: string }[] = []
@@ -232,18 +278,38 @@ async function readSession($: EngineInterface, input: Record<string, unknown>, e
       const line = parseNumbered(raw)
       if (!line) return
       lines.push(line)
-      if (renderLine(line.text) !== undefined) shown++
+      if (renderLine(line.text, format) !== undefined) shown++
       if (shown > count * 2) return false
     })
-    return [`${head} · from the start`, ...nearby(lines, lines[0]?.number ?? 1, count * 2, false)].join('\n')
+    return [`${head} · from the start`, ...nearby(lines, lines[0]?.number ?? 1, count * 2, false, format)].join('\n')
   }
 
   // Context lines include API logs and attachments, so read well past `count` records each way.
   const contextLines = Math.max(40, count * 10)
-  const needles = anchorNeedles(around)
+  const spot = parseAround(around)
+  if (spot.line) {
+    // The same session can be under two roots (a copy kept elsewhere): with a time, take the copy whose line holds it.
+    const timeNeedle = spot.time ? `"${timeKey(format)}":"${spot.time}` : undefined
+    let chosen = file
+    let lines: { number: number; text: string }[] | undefined
+    for (const candidate of timeNeedle ? files : []) {
+      lines = await linesAtTime($, tool, candidate, spot.line, contextLines, timeNeedle!)
+      if (lines) {
+        chosen = candidate
+        break
+      }
+    }
+    lines ??= await linesFromStart($, tool, file, spot.line, contextLines)
+    const shown = nearby(lines, spot.line, count, true, format)
+    if (!shown.length) throw new Error(`line ${spot.line} of session ${names[0]} shows no message; pass a line from a search_sessions snippet`)
+    const where = chosen === file ? head : `Session ${names[0]}${format === 'claude' ? '' : ` (${FORMAT_NAMES[format]})`} · ${chosen}`
+    return [`${where} · around line ${spot.line}`, ...shown].join('\n')
+  }
+  const needles = anchorNeedles(spot.time ?? around, format)
+  const timeNeedle = `"${timeKey(format)}":"`
   for (const needle of needles) {
     const byFile = new Map<string, { number: number; text: string; isMatch: boolean }[]>()
-    await eachLine($, contextArgv(tool, needle, contextLines, [file, subagents]), raw => {
+    await eachLine($, contextArgv(tool, needle, contextLines, paths), raw => {
       const line = parseNumbered(raw)
       if (!line) return
       const list = byFile.get(line.file) ?? []
@@ -256,14 +322,41 @@ async function readSession($: EngineInterface, input: Record<string, unknown>, e
     const lines = byFile.get(target)!
     const anchor = lines.find(line => line.isMatch)?.number ?? lines[0]!.number
     const where = target === file ? '' : ` · in subagent transcript ${sessionIdFromPath(target)}`
-    const shown = nearby(lines, anchor, count)
+    const shown = nearby(lines, anchor, count, true, format)
     if (!shown.length) continue
     // A timestamp found only by a shorter prefix lands on the first record of that minute, hour or day: say so.
-    const prefix = needle.startsWith('"timestamp":"') && needle !== needles[0] ? needle.slice('"timestamp":"'.length) : undefined
+    const prefix = needle.startsWith(timeNeedle) && needle !== needles[0] ? needle.slice(timeNeedle.length) : undefined
     const place = prefix ? `${around} not found; the first record at ${prefix}` : `around ${around}`
     return [`${head} · ${place}${where}`, ...shown].join('\n')
   }
-  throw new Error(`"${around}" is not in session ${names[0]}; pass a timestamp from a search_sessions snippet`)
+  throw new Error(`"${around}" is not in session ${names[0]}; pass the time and L<line> from a search_sessions snippet`)
+}
+
+/**
+ * The file's lines within `lines` of line `number`, read only around the lines holding the record's time (a time can
+ * repeat, so the one at `number` is picked). Undefined when line `number` does not hold it.
+ */
+async function linesAtTime($: EngineInterface, tool: Searcher, file: string, number: number, lines: number, timeNeedle: string) {
+  const found: { number: number; text: string; isMatch: boolean }[] = []
+  await eachLine($, contextArgv(tool, timeNeedle, lines, [file], false), raw => {
+    const line = parseNumbered(raw)
+    if (line && Math.abs(line.number - number) <= lines) found.push(line)
+  })
+  return found.some(line => line.isMatch && line.number === number) ? found : undefined
+}
+
+/** The file's lines within `lines` of line `number`, read from the file's start up to the window's end. */
+async function linesFromStart($: EngineInterface, tool: Searcher, file: string, number: number, lines: number) {
+  const inWindow = (line: { number: number }) => Math.abs(line.number - number) <= lines
+  const found: { number: number; text: string }[] = []
+  const argv = tool === 'rg' ? ['rg', '--no-config', '-a', '--null', '--with-filename', '-n', '--color', 'never', '', '--', file] : ['grep', '-a', '-Z', '-H', '-n', '', '--', file]
+  await eachLine($, argv, raw => {
+    const line = parseNumbered(raw)
+    if (!line) return
+    if (line.number > number + lines) return false
+    if (inWindow(line)) found.push(line)
+  })
+  return found
 }
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error))

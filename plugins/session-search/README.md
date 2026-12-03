@@ -2,24 +2,26 @@
 
 Claude Code keeps every session as a transcript under `~/.claude/projects`, but a new session cannot see them. When you ask "what did we decide about X last week?", Claude has to guess, or you have to find the session yourself.
 
-This plugin gives Claude two tools over those transcripts:
+This plugin gives Claude two tools over those transcripts, and over the ones Codex and Antigravity write on the same machine:
 
 - `search_sessions` finds past sessions on this machine that mention your words. It lists them by their newest match, each with its id, the dates of its matches, folder, first prompt and up to 3 short snippets.
-- `read_session` shows the messages of one session around a timestamp or snippet from a search result, 300 characters each.
+- `read_session` shows the messages of one session around a line, timestamp or snippet from a search result, 300 characters each.
 
 Nothing is indexed, summarized or loaded at session start. Each search reads the raw transcripts when Claude calls it.
 
 ## How it works
 
+- It searches these folders when they exist: Claude Code's `~/.claude/projects` (or `$CLAUDE_CONFIG_DIR/projects`), Codex's `~/.codex/sessions` and `~/.codex/archived_sessions` (or under `$CODEX_HOME`), and Antigravity's `transcript_full.jsonl` files under `~/.gemini/antigravity-cli` and under `~/.t3/userdata/providers/antigravity` (Antigravity run inside [T3 Code](https://github.com/pingdotgg/t3code)). Results from Codex and Antigravity are marked with the agent's name. Antigravity transcripts record no working folder, so a `project` filter leaves them out. Older Codex transcripts carry no time on their messages: their snippets show only a line, and the session's date comes from its file name. A T3 Code handoff summary that opens a session is not searched as a prompt.
 - `search_sessions` runs `rg` (ripgrep) or, when that is missing, `grep` over every `*.jsonl` transcript, including subagent transcripts, and parses only the lines that match. A query is words that must all occur somewhere in one session, a `"quoted phrase"`, or a `/regex/`. A regex is first run over the raw JSON lines, so `^`, `$` and line breaks inside it match nothing; words are the surer form. A query with another `/` inside, such as `/etc/nginx/`, is a path and searched as words; write `\/` for a slash inside a regex. Lookaround and backreferences work with both rg and grep. Optional filters: `project` (a folder prefix or name), `since` (a date, `7d` or `12h`), `limit` (10 by default, at most 50).
-- Your prompts, Claude's replies and tool inputs (the commands and paths) are searched. Tool output is searched only with `includeResults`, since logs and file dumps mention almost everything. Text that Claude Code adds to a prompt (skill and hook text, system reminders, local command output) is not searched.
+- Your prompts, Claude's replies and tool inputs (the commands and paths) are searched. Tool output is searched only with `includeResults`, since logs and file dumps mention almost everything. Text that Claude Code adds to a prompt (skill and hook text, system reminders, local command output) is not searched, nor the instructions, attachment lists and notes Codex, Antigravity and T3 Code wrap around one. A command you ran yourself in Codex counts as a tool call, its output as tool output. A prompt that T3 Code passed on from another agent or a scheduled task is shown as `relayed by T3 Code`, not as yours.
 - The current session is left out.
-- `read_session` finds its place with the same search tool, so a 300 MB transcript is never read whole. It shows the records the way the continue-session skill in [this gist](https://gist.github.com/Tomcc/b7b0f348b1628ad94bdef918e449b330) does: each message's text, and each tool call's command or path, joined and cut at 300 characters. Tool output is not shown.
+- Each snippet shows the time of its message and its line in the transcript, such as `[2026-11-25T01:01:20.123Z L45 user]`; `read_session` takes either or both back as `around`. The line points at the very message even when several share a time. A subagent's snippet shows only its time.
+- `read_session` finds its place with the same search tool, so a 300 MB transcript is never read whole; given a line without a time, it reads the transcript from the start up to that line. It shows the records the way the continue-session skill in [this gist](https://gist.github.com/Tomcc/b7b0f348b1628ad94bdef918e449b330) does: each message's text, and each tool call's command or path, joined and cut at 300 characters. Tool output is not shown. Given only a time, it starts at the first message with that time, so when several share one (Antigravity records times to the second) the `>` mark can land on an earlier one; the line avoids that.
 - Secrets in the output are replaced with a tag naming the kind of secret, using the patterns of the [secret-guard](../secret-guard) plugin.
 
 ## Options
 
-`extraRoots` (default empty): more transcript folders, separated by `;`. Use it to search the sessions of your other OS too: `/mnt/c/Users/<you>/.claude/projects` from WSL, or `\\wsl.localhost\Ubuntu\home\<you>\.claude\projects` from Windows.
+`extraRoots` (default empty): more transcript folders, separated by `;`. Use it to search the sessions of your other OS too: `/mnt/c/Users/<you>/.claude/projects` from WSL, or `\\wsl.localhost\Ubuntu\home\<you>\.claude\projects` from Windows, and the same OS's `.codex/sessions`, `.codex/archived_sessions` and `.t3/userdata/providers/antigravity` if you use those agents there. A folder's format is told from its file names, so any of them works here.
 
 `loadTools` (default false): put both tools in every request instead of behind tool search.
 
@@ -41,6 +43,8 @@ Search time on my machine, measured through Claude Code with the files already i
 | Windows, plus WSL sessions over `\\wsl.localhost` | 1,031 | rg | 7.2 to 7.4 s |
 
 Reading WSL files from Windows is the slow case; from WSL, both sets take 2.5 s. No index is needed at this size.
+
+Later, with 1,637 Claude Code transcripts (2.4 GB) in WSL, the `grep` scan that finds matching lines took 1.1 s for a rare word, timed on its own; adding 350 Codex and 183 Antigravity transcripts (about 450 MB) raised it to 1.35 s. A search for several common words takes longer, since each matching line is parsed: 7.8 s for four words found in hundreds of sessions.
 
 Requires `rg` or GNU `grep` on the PATH (macOS's grep lacks the options used). Windows has no `grep` on the PATH by default; install ripgrep (`winget install BurntSushi.ripgrep.MSVC`).
 

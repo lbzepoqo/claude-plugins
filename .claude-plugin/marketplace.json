@@ -69,7 +69,7 @@
     {
       "name": "session-search",
       "source": "./plugins/session-search",
-      "description": "Gives Claude a search over your past Claude Code sessions: it greps the raw transcripts on demand, with no index, no model calls and nothing added at session start"
+      "description": "Gives Claude a search over your past Claude Code, Codex and Antigravity sessions: it greps the raw transcripts on demand, with no index, no model calls and nothing added at session start"
     }
   ]
 }

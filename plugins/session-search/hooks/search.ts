@@ -15,6 +15,28 @@ export type Query = {
 /** The term as it is spelled inside a JSON string, so the prefilter finds `"quoted"` or `C:\path` in the raw line. */
 export const jsonEscape = (text: string) => JSON.stringify(text).slice(1, -1)
 
+/**
+ * Each spelling of the text in a raw line: inside a JSON string, and inside a JSON string that is itself in a JSON
+ * string, as Codex keeps a tool call's arguments (`C:\path` is `C:\\\\path` there).
+ */
+export const rawSpellings = (text: string): string[] => [...new Set([jsonEscape(text), jsonEscape(jsonEscape(text))])]
+
+/**
+ * A phrase as it is in a Codex command kept as a list of words (`["bash","-lc","ls -la"]`), which is shown joined with
+ * spaces. A phrase that spans list items holds at least one pair of neighbouring words with the list's `","` (or
+ * `", "`, as some rollouts write it) between them, so two spellings per pair find every such line for the full check
+ * on the parsed text; one within a single item is found by its plain spelling. Only in the arguments' JSON inside a
+ * JSON string, the one place such lists are.
+ */
+export const argvSpellings = (phrase: string): string[] => {
+  const words = phrase.split(' ')
+  const spellings: string[] = []
+  for (let index = 0; index + 1 < words.length; index++) {
+    for (const boundary of ['","', '", "']) spellings.push(jsonEscape(`${jsonEscape(words[index]!)}${boundary}${jsonEscape(words[index + 1]!)}`))
+  }
+  return spellings
+}
+
 /** Terms (a "quoted phrase" is one term), or `/regex/`. Returns an error text when the query is unusable. */
 export const parseQuery = (raw: unknown): Query | string => {
   const text = typeof raw === 'string' ? raw.trim() : ''
@@ -30,7 +52,7 @@ export const parseQuery = (raw: unknown): Query | string => {
   }
   const terms = [...new Set([...text.matchAll(/"([^"]+)"|(\S+)/g)].map(match => (match[1] ?? match[2] ?? '').toLowerCase()).filter(Boolean))]
   if (!terms.length) return 'query is empty'
-  return { label: text, terms, prefilter: { fixed: true, patterns: terms.map(jsonEscape) } }
+  return { label: text, terms, prefilter: { fixed: true, patterns: [...new Set(terms.flatMap(term => [...rawSpellings(term), ...argvSpellings(term)]))] } }
 }
 
 export type Entry = {
@@ -41,6 +63,8 @@ export type Entry = {
   text: string
   /** For `tool`: the command, path or pattern read_session shows. */
   summary?: string
+  /** For `user`: T3 Code relayed it from another agent or a scheduled task; the user did not type it. */
+  relayed?: boolean
 }
 
 export type TranscriptRecord = {
@@ -69,26 +93,160 @@ const stringsIn = (value: unknown, found: string[] = []): string[] => {
   return found
 }
 
+/** The command a tool input runs: Claude's `command`, Codex's `cmd` or `command` list, Antigravity's `CommandLine`. */
+const commandOf = (input: unknown): string | undefined => {
+  if (!input || typeof input !== 'object') return undefined
+  const fields = input as Record<string, unknown>
+  for (const key of ['command', 'cmd', 'CommandLine']) {
+    const value = fields[key]
+    if (typeof value === 'string') return value
+    if (Array.isArray(value) && value.length && value.every(part => typeof part === 'string')) return value.join(' ')
+  }
+  return undefined
+}
+
 /**
  * The searchable text of a tool input: the command when there is one, else its string values as written. Not its JSON:
  * there a Windows path has doubled backslashes, which a query term does not.
  */
-export const toolInputText = (input: unknown): string => {
-  if (input && typeof input === 'object' && typeof (input as { command?: unknown }).command === 'string') return (input as { command: string }).command
-  return stringsIn(input).join(' · ')
-}
+export const toolInputText = (input: unknown): string => commandOf(input) ?? stringsIn(input).join(' · ')
 
 /** A tool input for display: the command, path or pattern it names, else its searchable text. */
 export const toolSummary = (input: unknown): string => {
+  const command = commandOf(input)
+  if (command !== undefined) return command
   if (input && typeof input === 'object') {
     const fields = input as Record<string, unknown>
-    for (const key of ['command', 'file_path', 'path', 'pattern', 'query', 'url', 'description', 'prompt']) if (typeof fields[key] === 'string') return fields[key] as string
+    for (const key of ['file_path', 'path', 'Path', 'pattern', 'query', 'url', 'description', 'prompt']) if (typeof fields[key] === 'string') return fields[key] as string
   }
   return toolInputText(input)
 }
 
+/** Which agent wrote a transcript, told by its path: Codex names its files `rollout-…`, Antigravity keeps `brain/<id>/.system_generated/logs/transcript_full.jsonl`. */
+export type Format = 'claude' | 'codex' | 'antigravity'
+
+export const formatOf = (file: string): Format => {
+  if (/[\\/]\.system_generated[\\/]logs[\\/][^\\/]+\.jsonl$/.test(file)) return 'antigravity'
+  if (/(^|[\\/])rollout-[^\\/]*\.jsonl$/.test(file)) return 'codex'
+  return 'claude'
+}
+
+export const FORMAT_NAMES: Record<Format, string> = { claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity' }
+
+/** The key a format's records keep their time under. */
+export const timeKey = (format: Format) => (format === 'antigravity' ? 'created_at' : 'timestamp')
+
+const parseJson = (text: string): unknown => {
+  try {
+    return JSON.parse(text)
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Text a harness adds inside a user's turn: Claude Code's reminders and local command output, and the instructions,
+ * runtime note, attachment list and metadata T3 Code and Antigravity wrap around a prompt. Tags may carry attributes.
+ */
+const ADDED_TAGS = 'system-reminder|local-command-stdout|local-command-caveat|t3_code_instructions|runtime_info|t3_context|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE'
+const ADDED_TEXT = new RegExp(`<(${ADDED_TAGS})(?:\\s[^>]*)?>[\\s\\S]*?</\\1>`, 'g')
+/** A slash command's own message and arguments, which a title leaves out too. */
+const COMMAND_TEXT = /<(command-message|command-args)>[\s\S]*?<\/\1>/g
+/** T3 Code's `<user_request>` inside Antigravity's envelope: first in it, or right after T3 Code's instructions. */
+const T3_WRAPPER = /^\s*<USER_REQUEST>\s*(?:<t3_code_instructions>[\s\S]*?<\/t3_code_instructions>\s*)?<user_request>([\s\S]*)<\/user_request>/
+/** T3 Code's note on who sent a relayed message, which opens the prompt once the wrapping above is gone. */
+const T3_NOTE = /^\s*\[T3 Code: [^\]\n]*\]/
+
+/**
+ * What a user's turn says once harness text is gone, and whether T3 Code relayed it. Antigravity wraps a prompt in
+ * `<USER_REQUEST>`; when T3 Code wraps it again in `<user_request>` inside, only that inside counts: T3 Code's notes
+ * follow it untagged. The tags are dropped only there, so a prompt that quotes them keeps them.
+ */
+export const typedText = (raw: string): { text: string; relayed: boolean } => {
+  const isEnvelope = /^\s*<USER_REQUEST>/.test(raw)
+  const wrapped = isEnvelope ? T3_WRAPPER.exec(raw)?.[1] : undefined
+  const inner = wrapped ?? (isEnvelope ? raw.replace(/<\/?USER_REQUEST>/g, ' ') : raw)
+  const text = inner.includes('<') ? inner.replace(ADDED_TEXT, ' ') : inner
+  const note = T3_NOTE.exec(text)
+  return note ? { text: text.slice(note[0].length), relayed: true } : { text, relayed: false }
+}
+
+const userEntry = (raw: string): Entry => {
+  const { text, relayed } = typedText(raw)
+  return relayed ? { role: 'user', text, relayed } : { role: 'user', text }
+}
+
+/** Codex user messages it writes itself: AGENTS.md, the environment and plugin notes. */
+const CODEX_ADDED = /^\s*(?:# AGENTS\.md instructions|<environment_context>|<recommended_plugins>|<user_instructions>)/
+/** A command the user ran with `!` in Codex, recorded as a user message with its output; the output can hold any tag. */
+const USER_SHELL = /^\s*<user_shell_command>\s*<command>\s*([\s\S]*?)\s*<\/command>(?:\s*<result>\s*([\s\S]*)<\/result>)?/
+/** The tool name a command the user ran shows under. */
+export const USER_SHELL_NAME = 'user shell'
+/** Items older rollouts keep on the line itself, with no time, instead of in a `response_item` record. */
+const CODEX_ITEMS = new Set(['message', 'function_call', 'function_call_output', 'custom_tool_call', 'custom_tool_call_output'])
+
+/** A Codex rollout line: messages, tool calls and their output from `response_item` records; the rest repeats them or is state. */
+const parseCodex = (parsed: Record<string, unknown>): TranscriptRecord | undefined => {
+  const isOld = typeof parsed.type === 'string' && CODEX_ITEMS.has(parsed.type) && !('payload' in parsed)
+  const payload = (isOld ? parsed : parsed.type === 'response_item' ? parsed.payload : undefined) as Record<string, unknown> | undefined
+  if (!payload) return undefined
+  const entries: Entry[] = []
+  let isMeta = false
+  if (payload.type === 'message' && (payload.role === 'user' || payload.role === 'assistant')) {
+    const role = payload.role
+    const texts = Array.isArray(payload.content) ? payload.content.map(block => (block as Block)?.text).filter((text): text is string => typeof text === 'string') : []
+    if (role === 'user' && texts.some(text => CODEX_ADDED.test(text))) isMeta = true
+    for (const text of texts) {
+      const shell = role === 'user' ? USER_SHELL.exec(text) : null
+      if (shell) {
+        const command = shell[1] ?? ''
+        entries.push({ role: 'tool', name: USER_SHELL_NAME, text: command, summary: command })
+        if (shell[2]?.trim()) entries.push({ role: 'result', text: shell[2] })
+      } else entries.push(role === 'user' ? userEntry(text) : { role, text })
+    }
+  } else if (payload.type === 'function_call' || payload.type === 'custom_tool_call') {
+    const raw = payload.type === 'function_call' ? payload.arguments : payload.input
+    const input = typeof raw === 'string' && payload.type === 'function_call' ? (parseJson(raw) ?? raw) : raw
+    const name = typeof payload.name === 'string' ? payload.name : 'tool'
+    entries.push({ role: 'tool', name, text: typeof input === 'string' ? input : toolInputText(input), summary: typeof input === 'string' ? input : toolSummary(input) })
+  } else if (payload.type === 'function_call_output' || payload.type === 'custom_tool_call_output') {
+    entries.push({ role: 'result', text: resultText(payload.output) })
+  } else return undefined
+  return { sessionId: '', timestamp: typeof parsed.timestamp === 'string' ? parsed.timestamp : '', cwd: '', isSidechain: false, isMeta, entries }
+}
+
+/** An Antigravity step: the user's input, the model's reply and tool calls, and tool output (`GENERIC`). System notes are skipped. */
+const parseAntigravity = (parsed: Record<string, unknown>): TranscriptRecord | undefined => {
+  const entries: Entry[] = []
+  const content = typeof parsed.content === 'string' ? parsed.content : ''
+  if (parsed.type === 'USER_INPUT') entries.push(userEntry(content))
+  else if (parsed.type === 'PLANNER_RESPONSE') {
+    if (content) entries.push({ role: 'assistant', text: content })
+    for (const call of Array.isArray(parsed.tool_calls) ? parsed.tool_calls : []) {
+      const { name, args } = (call ?? {}) as { name?: unknown; args?: unknown }
+      entries.push({ role: 'tool', name: typeof name === 'string' ? name : 'tool', text: toolInputText(args), summary: toolSummary(args) })
+    }
+  } else if (parsed.type === 'GENERIC') entries.push({ role: 'result', text: content })
+  else return undefined
+  return { sessionId: '', timestamp: typeof parsed.created_at === 'string' ? parsed.created_at : '', cwd: '', isSidechain: false, isMeta: false, entries }
+}
+
+/** The summary of an earlier thread T3 Code hands a new provider as its first prompt: harness text, like a compaction summary. */
+const HANDOFF = /^\s*Context handoff \(full_thread_summary\):/
+
 /** One line of a transcript, or undefined when it is not a user or assistant message (titles, API logs, attachments). */
-export const parseRecord = (line: string): TranscriptRecord | undefined => {
+export const parseRecord = (line: string, format: Format = 'claude'): TranscriptRecord | undefined => {
+  const record = parseLine(line, format)
+  if (record && !record.isMeta && record.entries.some(entry => entry.role === 'user' && HANDOFF.test(entry.text))) record.isMeta = true
+  return record
+}
+
+const parseLine = (line: string, format: Format): TranscriptRecord | undefined => {
+  if (format !== 'claude') {
+    const parsed = parseJson(line)
+    if (!parsed || typeof parsed !== 'object') return undefined
+    return format === 'codex' ? parseCodex(parsed as Record<string, unknown>) : parseAntigravity(parsed as Record<string, unknown>)
+  }
   // Most lines are other record types, and API logs repeat whole requests: skip those before parsing.
   if (line.startsWith('{"type":"') && !/^\{"type":"(?:user|assistant)"/.test(line)) return undefined
   let parsed: Record<string, unknown>
@@ -105,7 +263,7 @@ export const parseRecord = (line: string): TranscriptRecord | undefined => {
   const entries: Entry[] = []
   const blocks: Block[] = typeof content === 'string' ? [{ type: 'text', text: content }] : Array.isArray(content) ? content : []
   for (const block of blocks) {
-    if (block?.type === 'text' && typeof block.text === 'string') entries.push({ role: type, text: block.text })
+    if (block?.type === 'text' && typeof block.text === 'string') entries.push(type === 'user' ? userEntry(block.text) : { role: type, text: block.text })
     else if (block?.type === 'tool_use') entries.push({ role: 'tool', name: typeof block.name === 'string' ? block.name : 'tool', text: toolInputText(block.input), summary: toolSummary(block.input) })
     else if (block?.type === 'tool_result') entries.push({ role: 'result', text: resultText(block.content) })
   }
@@ -119,23 +277,35 @@ export const parseRecord = (line: string): TranscriptRecord | undefined => {
   }
 }
 
-/** Text Claude Code adds inside a user's turn: reminders and the output of local commands. */
-const ADDED_TEXT = /<(system-reminder|local-command-stdout|local-command-caveat)>[\s\S]*?<\/\1>/g
-/** The same, plus a slash command's own message and arguments, which a title leaves out too. */
-const ADDED_OR_COMMAND_TEXT = /<(system-reminder|local-command-stdout|local-command-caveat|command-message|command-args)>[\s\S]*?<\/\1>/g
-
-/** The session id a transcript's file name holds: `<dir>/<id>.jsonl` → `<id>`. */
-export const sessionIdFromPath = (file: string) => file.replace(/^.*[\\/]/, '').replace(/\.jsonl$/, '')
+const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i
 
 /**
- * The entries a search looks at: no text Claude Code wrote into the user's turn (meta records, and reminders and command
- * output inside a typed one), tool results only when asked.
+ * The session id a transcript's path holds: `<dir>/<id>.jsonl` → `<id>`; for Codex the id that ends `rollout-<time>-<id>.jsonl`,
+ * for Antigravity the `brain/<id>` folder.
+ */
+export const sessionIdFromPath = (file: string) => {
+  const format = formatOf(file)
+  if (format === 'antigravity') return /([^\\/]+)[\\/]\.system_generated[\\/]logs[\\/][^\\/]+$/.exec(file)?.[1] ?? file
+  const name = file.replace(/^.*[\\/]/, '').replace(/\.jsonl$/, '')
+  if (format === 'codex') return new RegExp(`(${UUID.source})$`, 'i').exec(name)?.[1] ?? name
+  return name
+}
+
+/**
+ * When a Codex session started, from its file name, for the session dates of older rollouts whose records carry no
+ * time. The name holds the writer's local time, without a zone.
+ */
+export const codexFileTime = (file: string): string => {
+  const match = /rollout-(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})/.exec(file.replace(/^.*[\\/]/, ''))
+  return match ? `${match[1]}T${match[2]}:${match[3]}:${match[4]}` : ''
+}
+
+/**
+ * The entries a search looks at: no text a harness wrote into the user's turn (meta records; parsing already took the
+ * wrapping out of a typed one), tool results only when asked.
  */
 export const searchable = (record: TranscriptRecord, includeResults: boolean): Entry[] =>
-  record.entries
-    .filter(entry => (entry.role === 'result' ? includeResults : !(record.isMeta && entry.role === 'user')))
-    .map(entry => (entry.role === 'user' && entry.text.includes('<') ? { ...entry, text: entry.text.replace(ADDED_TEXT, ' ') } : entry))
-    .filter(entry => entry.text.trim())
+  record.entries.filter(entry => (entry.role === 'result' ? includeResults : !(record.isMeta && entry.role === 'user')) && entry.text.trim())
 
 /** Where the query occurs in the text: the position and length of each term found, or of the first regex match. */
 export const findIn = (text: string, query: Query): { index: number; length: number; terms: number } | undefined => {
@@ -198,6 +368,8 @@ const normalPath = (path: string) => path.replace(/\\/g, '/').replace(/\/+$/, ''
 /** A path with a separator matches a cwd it is a prefix of; a bare name matches any cwd containing it. */
 export const matchesProject = (cwd: string, project: string | undefined): boolean => {
   if (!project?.trim()) return true
+  // An unknown folder is in no project, not even `/`.
+  if (!cwd.trim()) return false
   const wanted = normalPath(project.trim())
   const actual = normalPath(cwd)
   if (!/[\\/]/.test(project)) return actual.includes(wanted)
@@ -212,10 +384,21 @@ export const parseSince = (since: unknown, now: number): number | undefined => {
   return Date.parse(since.trim())
 }
 
-export type Snip = { timestamp: string; role: Entry['role']; name?: string; isSidechain: boolean; text: string; score: number }
+export type Snip = {
+  timestamp: string
+  /** The line in the session's own transcript; absent for a subagent's, which read_session finds by time. */
+  line?: number
+  role: Entry['role']
+  name?: string
+  relayed?: boolean
+  isSidechain: boolean
+  text: string
+  score: number
+}
 
 export type SessionHit = {
   id: string
+  format: Format
   /** The transcript the first hit came from; a subagent's leads to its session's own file. */
   file: string
   cwd: string
@@ -236,33 +419,43 @@ export const mainTranscript = (file: string): string => {
 
 const MAX_SNIPPETS = 3
 
-/** Adds one prefiltered line to the sessions found so far. */
-export const collect = (sessions: Map<string, SessionHit>, file: string, line: string, options: SearchOptions): void => {
-  const record = parseRecord(line)
+/** Adds one prefiltered line, the `number`th of its file, to the sessions found so far. */
+export const collect = (sessions: Map<string, SessionHit>, file: string, line: string, options: SearchOptions, number?: number): void => {
+  const format = formatOf(file)
+  const record = parseRecord(line, format)
   if (!record) return
   const id = record.sessionId || sessionIdFromPath(file)
   if (id === options.exclude) return
-  if (!matchesProject(record.cwd, options.project)) return
-  if (options.since !== undefined && !(Date.parse(record.timestamp) >= options.since)) return
+  // Codex and Antigravity lines carry no folder; byFolder filters those sessions once their folder is known.
+  if (format === 'claude' && !matchesProject(record.cwd, options.project)) return
+  // Older Codex records carry no time: the session's dates come from its file name, and its snippets show no time.
+  const isUntimed = !record.timestamp && format === 'codex'
+  const when = isUntimed ? codexFileTime(file) : record.timestamp
+  if (options.since !== undefined) {
+    // A local time is at most 12 hours behind UTC: keep every session that may have run after `since`.
+    const instant = isUntimed ? Date.parse(`${when}Z`) + 12 * 3_600_000 : Date.parse(when)
+    if (!(instant >= options.since)) return
+  }
   for (const entry of searchable(record, options.includeResults)) {
     const found = termsIn(entry.text, options.query)
     if (!found.length) continue
     let session = sessions.get(id)
     if (!session) {
-      session = { id, file: mainTranscript(file), cwd: record.cwd, first: record.timestamp, last: record.timestamp, hits: 0, terms: new Set(), snippets: [] }
+      session = { id, format, file: mainTranscript(file), cwd: record.cwd, first: when, last: when, hits: 0, terms: new Set(), snippets: [] }
       sessions.set(id, session)
     }
     session.hits++
     for (const term of found) session.terms.add(term)
-    if (record.timestamp && (!session.first || record.timestamp < session.first)) session.first = record.timestamp
-    if (record.timestamp > session.last) session.last = record.timestamp
+    if (when && (!session.first || when < session.first)) session.first = when
+    if (when > session.last) session.last = when
     if (!record.isSidechain && session.cwd !== record.cwd && record.cwd) session.cwd = record.cwd
     // Keep the snippets that show the most terms, the earliest first among equals.
     const weakest = session.snippets.reduce<number>((low, snip, index) => (low < 0 || snip.score < session.snippets[low]!.score ? index : low), -1)
     if (session.snippets.length < MAX_SNIPPETS || (weakest >= 0 && found.length > session.snippets[weakest]!.score)) {
       const text = snippet(entry.text, options.query)
       if (text === undefined) continue
-      const snip: Snip = { timestamp: record.timestamp, role: entry.role, name: entry.name, isSidechain: record.isSidechain, text, score: found.length }
+      const isOwn = mainTranscript(file) === file
+      const snip: Snip = { timestamp: record.timestamp, line: isOwn ? number : undefined, role: entry.role, name: entry.name, relayed: entry.relayed, isSidechain: record.isSidechain, text, score: found.length }
       if (session.snippets.length < MAX_SNIPPETS) session.snippets.push(snip)
       else session.snippets[weakest] = snip
     }
@@ -275,26 +468,77 @@ export const ranked = (sessions: Map<string, SessionHit>, query: Query): Session
   return [...sessions.values()].filter(session => session.terms.size >= needed).sort((a, b) => (a.last < b.last ? 1 : a.last > b.last ? -1 : b.hits - a.hits))
 }
 
-/** The first prompt the user typed, from the head of a transcript: no command output, no text Claude Code wrote. */
-export const titleFrom = (lines: Iterable<string>): string | undefined => {
-  for (const line of lines) {
-    const record = parseRecord(line)
-    if (!record || record.isMeta || record.isSidechain) continue
-    const text = record.entries.find(entry => entry.role === 'user')?.text
-    if (!text) continue
-    // Scrubbed before it is flattened and cut: the .env rule needs its line starts, and a cut key is too short to match.
-    const flat = flatten(scrub(text.replace(ADDED_OR_COMMAND_TEXT, ' ')))
-    if (!flat || /^<command-name>/.test(flat)) continue
-    return flat
+/** The sessions whose folder is within `project`; one whose folder is unknown (Antigravity records none) is left out. */
+export const byFolder = (sessions: SessionHit[], project: string | undefined): SessionHit[] =>
+  project?.trim() ? sessions.filter(session => matchesProject(session.cwd, project)) : sessions
+
+/** A session's first typed prompt, whether T3 Code relayed it, and for Codex its folder: what the head of its transcript says. */
+export type Head = { title?: string; relayed?: boolean; cwd?: string }
+
+/** `each` over the sessions, 8 at a time: up to 50 children at once over a network share would crowd it. */
+const inBatches = async <T>(sessions: SessionHit[], each: (session: SessionHit) => Promise<T>): Promise<T[]> => {
+  const done: T[] = []
+  for (let start = 0; start < sessions.length; start += 8) done.push(...(await Promise.all(sessions.slice(start, start + 8).map(each))))
+  return done
+}
+
+/**
+ * The sessions to show, with titles, and how many match. Codex keeps a session's folder only in its first lines: with a
+ * project filter, every Codex session found is placed first; without one, only the shown sessions' heads are read.
+ */
+export const pickShown = async (found: SessionHit[], project: string | undefined, limit: number, headOf: (session: SessionHit) => Promise<Head>) => {
+  if (project?.trim()) await inBatches(found.filter(session => session.format === 'codex' && !session.cwd), async session => void (session.cwd = (await headOf(session)).cwd ?? ''))
+  const all = byFolder(found, project)
+  const shown = await inBatches(all.slice(0, limit), async (session): Promise<Rendered> => {
+    const head = await headOf(session)
+    if (!session.cwd && head.cwd) session.cwd = head.cwd
+    return { session, title: head.title, relayed: head.relayed }
+  })
+  return { shown, total: all.length }
+}
+
+/**
+ * The folder a Codex session ran in, from its `session_meta` or `turn_context` line, or in older rollouts from the
+ * `<cwd>` of the environment note in its first user message.
+ */
+export const codexFolder = (line: string): string | undefined => {
+  const parsed = parseJson(line) as { type?: unknown; payload?: { cwd?: unknown } } | undefined
+  if ((parsed?.type === 'session_meta' || parsed?.type === 'turn_context') && typeof parsed.payload?.cwd === 'string') return parsed.payload.cwd
+  if (!line.includes('environment_context')) return undefined
+  const texts = parseRecord(line, 'codex')?.entries.map(entry => entry.text) ?? []
+  for (const text of texts) {
+    const cwd = /<environment_context>[\s\S]*?<cwd>\s*([^<]*?)\s*<\/cwd>/.exec(text)?.[1]
+    if (cwd) return cwd
   }
   return undefined
 }
 
+/** The first prompt of a transcript's head, and whether T3 Code relayed it: no command output, no text a harness wrote. */
+export const titleOf = (lines: Iterable<string>, format: Format = 'claude'): { text: string; relayed: boolean } | undefined => {
+  for (const line of lines) {
+    const record = parseRecord(line, format)
+    if (!record || record.isMeta || record.isSidechain) continue
+    const entry = record.entries.find(entry => entry.role === 'user')
+    if (!entry?.text) continue
+    // Scrubbed before it is flattened and cut: the .env rule needs its line starts, and a cut key is too short to match.
+    const flat = flatten(scrub(entry.text.replace(COMMAND_TEXT, ' ')))
+    if (!flat || /^<command-name>/.test(flat)) continue
+    return { text: flat, relayed: entry.relayed === true }
+  }
+  return undefined
+}
+
+/** The first prompt the user typed, from the head of a transcript. */
+export const titleFrom = (lines: Iterable<string>, format: Format = 'claude'): string | undefined => titleOf(lines, format)?.text
+
 const cut = (text: string, length: number) => (text.length > length ? `${text.slice(0, length - 1)}…` : text)
 
-const label = (snip: Snip) => `${snip.isSidechain ? 'subagent ' : ''}${snip.role === 'tool' ? `tool ${snip.name}` : snip.role}`
+/** How read_session and the snippets name a prompt T3 Code relayed from another agent or a scheduled task. */
+const RELAYED = 'relayed by T3 Code'
 
-export type Rendered = { session: SessionHit; title?: string }
+const label = (snip: Snip) => `${snip.isSidechain ? 'subagent ' : ''}${snip.role === 'tool' ? `tool ${snip.name}` : snip.relayed ? RELAYED : snip.role}`
+
+export type Rendered = { session: SessionHit; title?: string; relayed?: boolean }
 
 /** The tool's answer: one block per session, its id, dates, folder, title and snippets. */
 export const renderResults = (
@@ -308,34 +552,56 @@ export const renderResults = (
   const head = total
     ? `${total} session${total === 1 ? '' : 's'} match ${query.label} (${scope})${total > shown.length ? `; the ${shown.length} with the newest matches shown` : ''}.`
     : `No session matches ${query.label} (${scope}).`
-  const blocks = shown.map(({ session, title }, index) => {
+  const blocks = shown.map(({ session, title, relayed }, index) => {
     const dates = session.first.slice(0, 10) === session.last.slice(0, 10) ? session.first.slice(0, 10) : `${session.first.slice(0, 10)} to ${session.last.slice(0, 10)}`
-    const lines = [`${index + 1}. ${session.id} · ${dates} · ${session.cwd || 'unknown folder'} · ${session.hits} match${session.hits === 1 ? '' : 'es'}`]
-    if (title) lines.push(`   Title: ${cut(title, 120)}`)
-    const snippets = [...session.snippets].sort((a, b) => (a.timestamp < b.timestamp ? -1 : 1))
-    for (const snip of snippets) lines.push(`   [${snip.timestamp} ${label(snip)}] ${snip.text}`)
+    const agent = session.format === 'claude' ? '' : ` · ${FORMAT_NAMES[session.format]}`
+    const lines = [`${index + 1}. ${session.id}${agent} · ${dates} · ${session.cwd || 'unknown folder'} · ${session.hits} match${session.hits === 1 ? '' : 'es'}`]
+    if (title) lines.push(`   Title${relayed ? ` (${RELAYED})` : ''}: ${cut(title, 120)}`)
+    const snippets = [...session.snippets].sort((a, b) => (a.timestamp !== b.timestamp ? (a.timestamp < b.timestamp ? -1 : 1) : (a.line ?? 0) - (b.line ?? 0)))
+    for (const snip of snippets) lines.push(`   [${[snip.timestamp, snip.line ? `L${snip.line}` : '', label(snip)].filter(Boolean).join(' ')}] ${snip.text}`)
     return lines.join('\n')
   })
   const tail = stats.problems.length ? [`Not searched: ${stats.problems.join('; ')}`] : []
-  const hint = shown.length ? ['Read around a match with read_session, passing the id and a timestamp from a snippet.'] : []
+  const hint = shown.length ? ['Read around a match with read_session: pass the id and, as around, what a snippet shows in brackets before its role (a time and L<line>, or either).'] : []
   return [head, ...blocks, ...tail, ...hint].join('\n\n')
 }
 
+/**
+ * The time and line a snippet shows in its brackets (`2026-11-25T01:01:20.123Z L45`), as read_session gets them back:
+ * alone, together, or as the whole pasted snippet line, brackets first. Empty for anything else, such as snippet text
+ * that starts with a date.
+ */
+export const parseAround = (around: string): { time?: string; line?: number } => {
+  const text = around.trim()
+  const ANCHOR = /^(\d{4}-\d{2}-\d{2}(?:[T ][\d:.]+Z?)?)?\s*(?:(?:L|line\s*)(\d+))?/i
+  const inside = /^\[([^\]]*)\]/.exec(text)?.[1]?.trim()
+  const match = inside !== undefined ? ANCHOR.exec(inside) : new RegExp(`${ANCHOR.source}$`, 'i').exec(text)
+  const time = match?.[1]?.replace(' ', 'T')
+  const line = match?.[2] ? Number(match[2]) : undefined
+  return { ...(time ? { time } : {}), ...(line ? { line } : {}) }
+}
+
 /** How read_session finds its place: a timestamp's prefixes from exact to the day, or a snippet's text, longest first. */
-export const anchorNeedles = (around: string): string[] => {
+export const anchorNeedles = (around: string, format: Format = 'claude'): string[] => {
   const text = around.trim()
   if (/^\d{4}-\d{2}-\d{2}(?:[T ][\d:.]+Z?)?$/.test(text)) {
     const iso = text.replace(' ', 'T')
-    return [...new Set([iso, iso.slice(0, 19), iso.slice(0, 16), iso.slice(0, 13), iso.slice(0, 10)])].filter(prefix => prefix.length >= 10).map(prefix => `"timestamp":"${prefix}`)
+    return [...new Set([iso, iso.slice(0, 19), iso.slice(0, 16), iso.slice(0, 13), iso.slice(0, 10)])].filter(prefix => prefix.length >= 10).map(prefix => `"${timeKey(format)}":"${prefix}`)
   }
   // A snippet from search_sessions: its ellipses, folded spaces and redaction tags are not in the file, so use the longest
-  // plain piece, then shorter heads of it. Each as a JSON string holds it, and as it is when it was a tool input's JSON.
+  // plain piece, then shorter heads of it, then its tails: a command kept as a list of words (Codex) is joined with
+  // spaces for display, so only its last word, usually the script, is in the file as shown. Each as a JSON string holds
+  // it, as a JSON string inside one does (Codex tool arguments), and as it is when it was a tool input's JSON.
   const pieces = text.split(/…|\[secret-guard: [\w-]+\]/).map(piece => piece.trim()).sort((a, b) => b.length - a.length)
   const longest = pieces[0] ?? ''
   const heads: string[] = []
-  for (let length = Math.min(longest.length, 80); length >= 12; length = Math.floor(length / 2)) heads.push(longest.slice(0, length).trim())
+  const tails: string[] = []
+  for (let length = Math.min(longest.length, 80); length >= 12; length = Math.floor(length / 2)) {
+    heads.push(longest.slice(0, length).trim())
+    tails.push(longest.slice(-length).trim())
+  }
   if (!heads.length && longest) heads.push(longest)
-  return [...new Set(heads.flatMap(head => [jsonEscape(head), head]))]
+  return [...new Set([...heads, ...tails].flatMap(piece => [...rawSpellings(piece), piece]))]
 }
 
 /** One record as read_session shows it, the way the continue-session skill does: its blocks joined, capped at `cap`. */
@@ -348,13 +614,16 @@ export const renderRecord = (record: TranscriptRecord, cap = 300): string | unde
     .map(entry => (entry.role === 'tool' ? `${entry.name}: ${flatten(scrub(entry.summary ?? entry.text))}` : flatten(scrub(entry.text))))
     .filter(part => part && !part.endsWith(': '))
   if (!parts.length) return undefined
-  const role = record.entries.some(entry => entry.role === 'user') ? 'user' : 'assistant'
-  return `[${record.timestamp}${record.isSidechain ? ' subagent' : ''} ${role}] ${cut(parts.join(' | '), cap)}`
+  const typed = record.entries.find(entry => entry.role === 'user' || entry.name === USER_SHELL_NAME)
+  const role = !typed ? 'assistant' : typed.relayed ? RELAYED : 'user'
+  // Older Codex records have no time.
+  const labels = [record.timestamp, record.isSidechain ? 'subagent' : '', role].filter(Boolean).join(' ')
+  return `[${labels}] ${cut(parts.join(' | '), cap)}`
 }
 
 /** A raw transcript line as read_session shows it, or undefined when it shows nothing. */
-export const renderLine = (line: string): string | undefined => {
-  const record = parseRecord(line)
+export const renderLine = (line: string, format: Format = 'claude'): string | undefined => {
+  const record = parseRecord(line, format)
   return record ? renderRecord(record) : undefined
 }
 
@@ -372,9 +641,9 @@ export const parseNumbered = (raw: string): { file: string; number: number; isMa
  * anchor's record is marked with `>`, or the first shown record after it when the anchor line itself shows nothing (an
  * API log or attachment with the same timestamp).
  */
-export const nearby = (lines: { number: number; text: string }[], anchor: number, count: number, mark = true): string[] => {
+export const nearby = (lines: { number: number; text: string }[], anchor: number, count: number, mark = true, format: Format = 'claude'): string[] => {
   const shown = lines
-    .map(line => ({ number: line.number, text: renderLine(line.text) }))
+    .map(line => ({ number: line.number, text: renderLine(line.text, format) }))
     .filter((line): line is { number: number; text: string } => line.text !== undefined)
     .sort((a, b) => a.number - b.number)
   const before = count > 0 ? shown.filter(line => line.number < anchor).slice(-count) : []

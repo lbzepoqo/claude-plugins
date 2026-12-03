@@ -1,7 +1,7 @@
 {
   "name": "session-search",
-  "version": "0.1.0",
-  "description": "Gives Claude a search over your past Claude Code sessions: it greps the raw transcripts on demand, with no index, no model calls and nothing added at session start",
+  "version": "0.2.0",
+  "description": "Gives Claude a search over your past Claude Code, Codex and Antigravity sessions: it greps the raw transcripts on demand, with no index, no model calls and nothing added at session start",
   "author": {
     "name": "lbzepoqo",
     "url": "https://github.com/lbzepoqo"
@@ -12,7 +12,7 @@
     "extraRoots": {
       "type": "string",
       "title": "Extra transcript folders",
-      "description": "More folders of session transcripts besides this install's own projects folder, separated by ;. For example another OS's: /mnt/c/Users/<you>/.claude/projects from WSL, or \\\\wsl.localhost\\Ubuntu\\home\\<you>\\.claude\\projects from Windows",
+      "description": "More folders of session transcripts besides this machine's own Claude Code, Codex and Antigravity folders, separated by ;. For example another OS's: /mnt/c/Users/<you>/.claude/projects from WSL, or \\\\wsl.localhost\\Ubuntu\\home\\<you>\\.claude\\projects from Windows, and its .codex/sessions, .codex/archived_sessions and .t3/userdata/providers/antigravity",
       "default": ""
     },
     "loadTools": {
