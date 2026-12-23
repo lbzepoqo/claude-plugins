@@ -222,7 +222,8 @@ export const secretCommand = (command: string, home: string): string | undefined
   if (/\b(console\.log|print|JSON\.stringify|json\.dumps)\(\s*(process\.env|os\.environ)\s*\)/.test(withoutDataHeredocs(command)))
     return 'printing the whole environment prints secrets'
   // A python or node script that starts no process is not shell, so only the files it names in strings are checked.
-  const literal = scriptLiterals(command).find(word => sensitivePath(word, home, /\s/.test(word) ? SPACED_PATHS : SENSITIVE_PATHS))
+  // One with a space is a path when its last part has none (`Project Backup/.env`); otherwise it is a sentence.
+  const literal = scriptLiterals(command).find(word => sensitivePath(word, home, /\s/.test(word) && !/\/[^\s/]+$/.test(word) ? SPACED_PATHS : SENSITIVE_PATHS))
   if (literal) return `${literal} is a credential file`
   for (const pipeline of commandPipelines(withoutDataHeredocs(command, { dropScripts: true }))) {
     for (const [index, segment] of pipeline.entries()) {

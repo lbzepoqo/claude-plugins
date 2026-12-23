@@ -268,6 +268,25 @@ test('a script that starts no process is checked by the files its strings name, 
     expect(secretCommand(command, HOME)).toBeDefined()
 })
 
+test('a script or data heredoc after other steps, or with arguments, is not shell, and the files it opens are still checked', () => {
+  for (const command of [`cp a b; python3 - <<'EOF'\nadd(ping.key)\nEOF`, `./x.sh >/dev/null 2>&1 || true; python3 -I - $F "$W" <<'EOF'\nd = defaultdict(set)\nEOF`,
+    `mkdir -p x; cat > x/a.ts <<'EOF'\nassert.match(ping.key, /^a/)\nEOF`, `python3 - <<'EOF'\nnote = ".env, and retention-system.md"\nEOF`,
+    `python3 - <<'EOF'\nnew = """db.execute(sql)\nreturn low.key"""\nEOF`,
+    `python3 - <<'EOF'\ns.index("test('a', () => {")\nEOF\ncat > a.ts <<'EOF'\nassert.match(ping.key, /^a/)\nEOF`,
+    `for f in a b; do ls $f; done; cat > a.ts <<'EOF'\nassert.match(ping.key, /^a/)\nEOF`,
+    `printf '%s\\n' 'Setup; if needed'\ncat > a.md <<'EOF'\nCopy it to .env first.\nEOF`, `# don't; if so\ncat > a.md <<'EOF'\nCopy it to .env first.\nEOF`])
+    expect(secretCommand(command, HOME)).toBeUndefined()
+  for (const command of [`cp a b; python3 - <<'EOF'\nopen('server.key')\nEOF`, `true; python3 - .env <<'EOF'\nopen(sys.argv[1])\nEOF`,
+    `cat .env; python3 - <<'EOF'\npass\nEOF`, `cat < .env; cat > a <<'EOF'\nx\nEOF`, `true; bash <<'EOF'\ncat server.key\nEOF`, `true; cat <<'EOF' | sh\ncat server.key\nEOF`,
+    `true; python3 - <<'EOF'\nos.system('cat server.key')\nEOF`, `python3 - <<'EOF'\nfrom os import system as run\nrun('cat server.key')\nEOF`,
+    `python3 - <<'EOF'\nexec(code)\nrun('cat server.key')\nEOF`, `python3 run.py <<'EOF'\ncat server.key\nEOF`,
+    `cd app; python3 - <<'EOF'\nPath('Project Backup/.env').read_text()\nEOF`, `python3 - <<'EOF'\ndb.execute("SELECT content FROM read_text('.env')")\nEOF`,
+    `python3 - <<'EOF'\nexecute("cat .env")\nEOF`, `cd app && \\\nif true; then\n  true; cat <<'EOF'\ncat .env\nEOF\nfi | sh`,
+    `for x in 1; do cat <<'EOF'\ncat .env\nEOF\ndone | sh`, `# don't\nif true; then\necho 'a'; cat <<'EOF'\ncat .env\nEOF\nfi | sh`, `if true; then cat <<'EOF'\ncat .env\nEOF\nfi | sh`, `for x in 1\ndo\ntrue; cat <<'EOF'\ncat .env\nEOF\ndone | sh`, `{ true; cat <<'EOF'\ncat .env\nEOF\n} | sh`,
+    `cat <<A; cat > b <<'B'\n$(cat .env)\nA\nx\nB`, `{\npython3 - <<'EOF'\nx = "}"\nEOF\ncat <<'EOF'\ncat .env\nEOF\n} | sh`, `true; cat > a <<'EOF'\nx\nEOF\ncat server.key`])
+    expect(secretCommand(command, HOME)).toBeDefined()
+})
+
 test('a listing or a plain read that keeps only counts or anchored names prints no value', () => {
   for (const command of ['env | grep -c TOKEN', 'env | wc -l', `env | grep -E '^(CLAUDE|ANTHROPIC)[A-Z_]*=' | cut -d= -f1 | sort`,
     `env | grep -i '^anthropic' | sed 's/=.*/=<set>/'`, `grep -c '^API_KEY=' .env 2>/dev/null`, `grep '^DB_' .env | cut -d '=' -f1`])

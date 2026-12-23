@@ -97,24 +97,36 @@ export const commandPipelines = (command: string): string[][] => {
 }
 
 // `cat` or `tee` writing a heredoc out is data, but only with a quoted delimiter: in a `<<EOF` body `$(…)` and backticks still run.
-// The opener line holds that command alone, after plain `&&` steps at most, so in `echo tee; python3 - <<'EOF'` or
-// `cat <<'EOF' | sh` the body is still read as commands. A step or a file name may be quoted (`cd "/my dir"`, `"$DIR/a.md"`), but
-// not hold `$(` or a backtick, and a trailing `# comment` is allowed. `\x60` is a backtick, which String.raw cannot hold.
+// That command comes last on the opener line, after steps that end in `&&` or `;`, so in `cat <<'EOF' | sh` the body is still read
+// as commands. A step or a file name may be quoted (`cd "/my dir"`, `"$DIR/a.md"`), but not hold a bracket, a backtick or another
+// heredoc, and a trailing `# comment` is allowed. `\x60` is a backtick, which String.raw cannot hold.
 const QUOTED = String.raw`'[^']*'|"(?:[^"\x60\\$]|\$(?!\())*"`
-const AND_STEP = String.raw`(?:[^<>|;&'"\x60\\()#]|${QUOTED})*`
+const STEPS = String.raw`(?:[^<'"\x60\\()#]|<(?!<)|${QUOTED})*(?:&&|;)`
 const FILE_NAME = String.raw`(?:[^\s<>|;&'"\x60\\()#]|${QUOTED})+`
 const heredocOpener = (writer: string) =>
-  new RegExp(String.raw`^(?:${AND_STEP}&&)*\s*(?:${writer})\s*<<-?\s*(['"])([\w.-]+)\1(?:\s*>>?\s*${FILE_NAME})?(?:\s+#.*)?\s*$`)
+  new RegExp(String.raw`^(?:${STEPS})?\s*(?:${writer})\s*<<-?\s*(['"])([\w.-]+)\1(?:\s*>>?\s*${FILE_NAME})?(?:\s+#.*)?\s*$`)
 const DATA_HEREDOC = heredocOpener(String.raw`cat(?:\s*>>?\s*${FILE_NAME})?|tee\s+(?:-a\s+)?${FILE_NAME}`)
 // A python or node script from a quoted heredoc is not shell, so a command name in its text does not run, unless the script
-// starts a process. The spawn words are matched anywhere in the body, so `filesystem` or `cursor.execute` keep it checked too.
-const SCRIPT_HEREDOC = heredocOpener(String.raw`(?:python3?|node)(?:\s+-)?`)
-const SPAWNS = /system|popen|subprocess|spawn|exec|child_process|\bpty\b/i
+// starts a process. The spawn words are matched anywhere in the body, so `spawnOptions` keeps it checked too.
+// A file name such as `retention-system.md` and SQL's `cursor.execute` do not.
+// `-` reads the script from the heredoc, and the words after it are its arguments. They stay on the opener line, which is checked.
+const SCRIPT_HEREDOC = heredocOpener(String.raw`(?:python3?(?:\s+-[BEIsSu]+)*|node)(?:\s+-(?:\s+${FILE_NAME})*)?`)
+const SPAWNS = /(?<![\w-])system|popen|subprocess|spawn|exec(?!ute\b)|(?<!\.)execute\b|child_process|\bpty\b/i
 const HEREDOC = /(?<!<)<<(?!<)-?\s*\\?(['"]?)([\w.-]+)\1/g
 // ponytail: counts brackets without reading quotes, so a stray `)` in an earlier quote can hide a group; a parser if that matters.
-const isGrouped = (text: string) => (text.match(/[({]/g)?.length ?? 0) > (text.match(/[)}]/g)?.length ?? 0)
+// A loop or condition is a group too: `for x in 1; do cat <<'EOF' … done | sh` sends the output of `cat` to a shell.
+const COMMAND_START = String.raw`(?:^|[;&|]|\b(?:do|then|else)[ \t])[ \t]*`
+const BLOCK_START = new RegExp(String.raw`${COMMAND_START}(?:if|for|while|until|case|select)\b`, 'gm')
+const BLOCK_END = new RegExp(String.raw`${COMMAND_START}(?:fi|done|esac)\b`, 'gm')
+// Quoted text and comments hold no loop or condition (`echo 'Setup; if needed'`).
+const NOT_KEYWORDS = /'[^']*'|"(?:[^"\\]|\\[\s\S])*"|\\[\s\S]|(?<![^\s;&|()])#.*/g
+const isGrouped = (text: string) => {
+  const code = text.replace(NOT_KEYWORDS, match => (match.startsWith('#') || match === '\\\n' ? '' : '_'))
+  const count = (source: string, pattern: RegExp) => source.match(pattern)?.length ?? 0
+  return count(text, /[({]/g) > count(text, /[)}]/g) || count(code, BLOCK_START) > count(code, BLOCK_END)
+}
 
-// Drops data heredoc bodies. Any other body is kept, and no line in it opens a data heredoc. Inside an open `{`, `(`, `<(` or `$(` the
+// Drops data heredoc bodies. Any other body is kept, and no line in it opens a data heredoc. Inside an open `{`, `(`, `<(`, `$(` or loop the
 // output of `cat` can go to bash (`{ cat <<'EOF' … } | bash`), so a body there is not data. With `dropScripts`, script bodies that
 // start no process go too. Both views read the lines the same way and differ only in what is returned.
 export const withoutDataHeredocs = (command: string, { dropScripts = false } = {}): string => {
@@ -128,8 +140,12 @@ const STRING_LITERAL = /(['"`])((?:(?!\1)[^\\\n]|\\.)*)\1/g
 // these are what is left to check once its code is no longer read as shell.
 export const scriptLiterals = (command: string): string[] => {
   const { raw, scriptLines } = readHeredocs(command)
-  return [...scriptLines].flatMap(index => [...(raw[index] ?? '').matchAll(STRING_LITERAL)].map(match => match[2] ?? ''))
+  return [...scriptLines].flatMap(index => literalsIn(raw[index] ?? ''))
 }
+// SQL can open a file it names in its own quotes (`db.execute("SELECT * FROM read_text('.env')")`), so those are read too.
+const SQL = /^\s*(?:select|with|from|copy|insert|create|attach|load|install|pragma)\b/i
+const literalsIn = (text: string): string[] =>
+  [...text.matchAll(STRING_LITERAL)].map(match => match[2] ?? '').flatMap(literal => (SQL.test(literal) ? [literal, ...literalsIn(literal)] : [literal]))
 
 // The command's lines without data heredoc bodies: `kept` with the quotes in other bodies blanked, `raw` as written, and the
 // indexes of the script body lines that start no process.
@@ -139,6 +155,8 @@ const readHeredocs = (command: string) => {
   const scriptLines = new Set<number>()
   let endings: string[] = []
   let isDataBody = false
+  // The lines outside heredoc bodies: a bracket or a word in a body opens and closes no group.
+  const shellLines: string[] = []
   let scriptStart = -1
   for (const line of command.split('\n')) {
     if (endings.length > 0) {
@@ -155,13 +173,14 @@ const readHeredocs = (command: string) => {
       continue
     }
     // After a trailing `\` the line continues the one before it, so its heredoc can belong to another command.
-    const isOpenerAlone = !kept.at(-1)?.endsWith('\\') && !isGrouped([...kept, line].join('\n'))
+    const isOpenerAlone = line.includes('<<') && !kept.at(-1)?.endsWith('\\') && !isGrouped([...shellLines, line].join('\n'))
     const opener = isOpenerAlone ? DATA_HEREDOC.exec(line) : null
     const script = isOpenerAlone && !opener ? SCRIPT_HEREDOC.exec(line) : null
     isDataBody = opener !== null
     endings = opener ? [opener[2] ?? ''] : script ? [script[2] ?? ''] : [...line.matchAll(HEREDOC)].map(match => match[2] ?? '')
     kept.push(line)
     raw.push(line)
+    shellLines.push(line)
     scriptStart = script ? kept.length : -1
   }
   return { kept, raw, scriptLines }
