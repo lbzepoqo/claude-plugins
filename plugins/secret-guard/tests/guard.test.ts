@@ -268,6 +268,17 @@ test('a script that starts no process is checked by the files its strings name, 
     expect(secretCommand(command, HOME)).toBeDefined()
 })
 
+test('process.env behind code punctuation is code, an env file is still a file', () => {
+  for (const command of [`bash <<'EOF'\nnode -e "spawn('x', { env: { ...process.env, HOME: root } })"\nEOF`, `sed -i "s/env: {}/env: { ...process.env }/" a.ts`,
+    'grep -n "process.env\\|Bun.env" test/db.ts'])
+    expect(secretCommand(command, HOME)).toBeUndefined()
+  for (const command of ['cat ...prod.env', 'cat ./prod.env', 'cat my-process.env', 'cat .env', `sed -n p "app/prod.env"`,
+    'cat app/process.env', 'cat .process.env', 'cat *process.env', 'cat bun.env', 'cat Bun.env', 'cat process.env', 'cat {.,}process.env'])
+    expect(secretCommand(command, HOME)).toBeDefined()
+  for (const path of ['/app/process.env', '/app/.process.env', '/app/bun.env', '/app/c.env'])
+    expect(sensitivePath(path, HOME)).toBe(true)
+})
+
 test('a script or data heredoc after other steps, or with arguments, is not shell, and the files it opens are still checked', () => {
   for (const command of [`cp a b; python3 - <<'EOF'\nadd(ping.key)\nEOF`, `./x.sh >/dev/null 2>&1 || true; python3 -I - $F "$W" <<'EOF'\nd = defaultdict(set)\nEOF`,
     `mkdir -p x; cat > x/a.ts <<'EOF'\nassert.match(ping.key, /^a/)\nEOF`, `python3 - <<'EOF'\nnote = ".env, and retention-system.md"\nEOF`,

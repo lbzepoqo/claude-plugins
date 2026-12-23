@@ -1,5 +1,5 @@
 import type { EngineInterface, Register, ToolCallResult } from 'claude-code'
-import { commandPipelines, pathWords, quotedWords, scriptLiterals, shellWords, withoutDataHeredocs, withoutJqFilter, writesFile } from './shell-read'
+import { commandPipelines, FILE_READER, pathWords, quotedWords, scriptLiterals, shellWords, withoutDataHeredocs, withoutJqFilter, writesFile } from './shell-read'
 
 // Derived from gitleaks' default rules, loosened where key formats change.
 const SECRET_RULES: readonly [string, RegExp][] = [
@@ -81,8 +81,8 @@ const SPACED_PATHS: readonly RegExp[] = [
 
 // Matched against the lowercased path with forward slashes and a leading slash.
 const SENSITIVE_PATHS: readonly RegExp[] = [
-  // `name.env` files, but not the code spellings a search names (`grep -rn process.env src`).
-  /\/\.env$/, /\/\.env\.(?!(example|sample|template|defaults|dist)$)[^/]+$/, /\/(?!(process|import\.meta|c)\.env$)[^/\\]+\.env$/,
+  // `name.env` files; CODE_ENV holds the code spellings that are not files.
+  /\/\.env$/, /\/\.env\.(?!(example|sample|template|defaults|dist)$)[^/]+$/, /\/[^/\\]+\.env$/,
   /\/\.envrc$/, /\/\.dev\.vars(\.[^/]+)?$/, /\/\.flaskenv$/,
   /\/\.(aws|gem|cargo|config\/git)\/credentials(\.toml)?$/, /\/credentials\.json$/, /\/service-account[^/]*\.json$/, /\/\.vault-token$/, /\/\.vault_pass$/,
   // A bare `e.key` or `event.key` in a command is code reading a field (`store.get(e.key)`), not a key file; a path to one still counts.
@@ -104,7 +104,13 @@ const SENSITIVE_PATHS: readonly RegExp[] = [
   /\/environ$/, /\/run\/secrets\//, /\/etc\/shadow$/, /\/etc\/ssh\/ssh_host_[^/]+_key$/,
 ]
 
+// The code spellings a search names (`grep -rn process.env src`), with the punctuation code puts before them (`...process.env`).
+// Only a bare word in this exact case counts: `app/process.env`, `.process.env`, `*process.env` and `bun.env` are files,
+// and so is any operand of a command that only reads files (`cat process.env`).
+const CODE_ENV = /^(?:[^\w/\\*?}]*(?:[^\w/\\*?}.]|\.{3}))?(?:process|import\.meta|Bun|c)\.env$/
+
 export const sensitivePath = (path: string, home: string, rules = SENSITIVE_PATHS): boolean => {
+  if (CODE_ENV.test(path)) return false
   // `$APPDATA` and `$LOCALAPPDATA` (Git Bash) and their `%…%` forms become Windows paths, so the AppData rules see them.
   const expanded = path.replace(/^(~|\$HOME|\$\{HOME\})(?=\/|$)/, home)
     .replace(/^(\$LOCALAPPDATA|\$\{LOCALAPPDATA\}|%LOCALAPPDATA%)(?=[\\/]|$)/i, 'C:\\AppData\\Local')
@@ -242,7 +248,7 @@ export const secretCommand = (command: string, home: string): string | undefined
       const checked = sources
         .filter((word, wordIndex) => !(SSH_CLIENTS.has(cmd) && (isKeyOption(sources[wordIndex - 1]) || /^-i./.test(word))))
         .flatMap(word => (word.includes('|') ? word.split('|').filter(part => !part.startsWith('\\')) : [word]))
-      const token = checked.find(word => sensitivePath(withoutTrailingPunctuation(word), home))
+      const token = checked.find(word => sensitivePath((FILE_READER.test(cmd) && CODE_ENV.test(word) ? './' : '') + withoutTrailingPunctuation(word), home))
       if (token && !(PLAIN_READERS.has(cmd) && isNameOnly())) return `${token} is a credential file`
       // A quoted sentence ends like many paths (`-m "~/.ssh/config: add a host"`), so a whole quoted word is held only to
       // the rules for paths with spaces, the ones that need it.

@@ -248,6 +248,9 @@ export const quotedWords = (segment: string): string[] => {
   return words
 }
 
+// The commands that only read the files they are given.
+export const FILE_READER = /^(?:\S*\/)?(?:cat|tac|nl|head|tail|less|more|bat|batcat|source|\.|cp|mv|base64|xxd|od|hexdump|strings)$/
+
 // The jq options that take values, and how many.
 const JQ_OPTION_VALUES = new Map([['--indent', 1], ['-L', 1], ['--arg', 2], ['--argjson', 2], ['--slurpfile', 2], ['--rawfile', 2]])
 
