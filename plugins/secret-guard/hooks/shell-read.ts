@@ -248,8 +248,27 @@ export const quotedWords = (segment: string): string[] => {
   return words
 }
 
-// The commands that only read the files they are given.
+// An option whose value is text for people names files without reading them (`--note "any word.key is refused"`). Only a quoted
+// value with a space in it counts, and only before `--`, after which every word is an operand. None counts when a word of the
+// segment is a command that joins its arguments into a new shell command, as `ssh host x --note "a; cat .env"` does, or one that
+// reads the files it is given and has no such option (`grep -e --note 'my server.key'`).
+const PROSE_OPTION = /^--(?:note|notes|message|body|title|description|comment|reason|summary)$/
+const PROSE_VALUE = /^(?:"(?=[^"]*\s)(?:[^"\\$\x60]|\\.)*"|'(?=[^']*\s)[^']*')$/
+const JOINS_ARGUMENTS = /^(?:\S*\/)?(?:(?:auto)?ssh|mosh|eval|watch|xargs|parallel|su|shell|(?:ba|z|da|k|fi)?sh|(?:wsl|cmd|powershell|pwsh)(?:\.exe)?)$/i
 export const FILE_READER = /^(?:\S*\/)?(?:cat|tac|nl|head|tail|less|more|bat|batcat|source|\.|cp|mv|base64|xxd|od|hexdump|strings)$/
+const SEARCHER = /^(?:\S*\/)?(?:[ef]?grep|rg|sed|g?awk|cut|sort|diff)$/
+export const withoutProseOptions = (segment: string): string => {
+  const tokens = shellTokens(segment)
+  if (!tokens || tokens.some(token => [JOINS_ARGUMENTS, FILE_READER, SEARCHER].some(rule => rule.test(token)))) return segment
+  const optionsEnd = tokens.findIndex(token => /^(['"]?)--\1$/.test(token))
+  const kept = tokens.filter((token, index) => {
+    if (optionsEnd !== -1 && index > optionsEnd) return true
+    if (PROSE_OPTION.test(tokens[index - 1] ?? '')) return !PROSE_VALUE.test(token)
+    const equals = token.indexOf('=')
+    return !(equals > 0 && PROSE_OPTION.test(token.slice(0, equals)) && PROSE_VALUE.test(token.slice(equals + 1)))
+  })
+  return kept.length < tokens.length ? kept.join(' ') : segment
+}
 
 // The jq options that take values, and how many.
 const JQ_OPTION_VALUES = new Map([['--indent', 1], ['-L', 1], ['--arg', 2], ['--argjson', 2], ['--slurpfile', 2], ['--rawfile', 2]])

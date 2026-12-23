@@ -298,6 +298,17 @@ test('a script or data heredoc after other steps, or with arguments, is not shel
     expect(secretCommand(command, HOME)).toBeDefined()
 })
 
+test('quoted prose given to an option such as --note names files without reading them', () => {
+  for (const command of [`$C 174 --outcome issue --note "treats any word.key as a file (ping.key and \`.env\` too)"`.replace(/`/g, '\\`'),
+    `node a.mjs add --note 'any word.key was refused' --project hq`, `tool --description="set PORT in .env first"`,
+    `tool --note 'PORT=3000 goes in .env'`, `tool --note='PORT=3000 goes in .env'`])
+    expect(secretCommand(command, HOME)).toBeUndefined()
+  for (const command of ['tool --note "see $(cat .env)"', 'tool --note "see `cat server.key`"', 'tool --note "a b" server.key', 'tool --note "a b" < .env',
+    'tool --note "a b"; cat .env', `ssh host tool --note "a; cat .env"`, `timeout 5 /usr/bin/ssh host x --title 'a; cat .env'`, `bash -c "cat server.key"`,
+    `cmd.exe /c x --note "a & type .env"`, 'tool --note server.key', `tool -- --note 'my server.key'`, `tool '--' --note 'my server.key'`, `grep -e --note 'backup server.key'`, 'tool --file "a b" server.key', 'cat " --note " .env " x"', 'tool "cat server.key"'])
+    expect(secretCommand(command, HOME)).toBeDefined()
+})
+
 test('a listing or a plain read that keeps only counts or anchored names prints no value', () => {
   for (const command of ['env | grep -c TOKEN', 'env | wc -l', `env | grep -E '^(CLAUDE|ANTHROPIC)[A-Z_]*=' | cut -d= -f1 | sort`,
     `env | grep -i '^anthropic' | sed 's/=.*/=<set>/'`, `grep -c '^API_KEY=' .env 2>/dev/null`, `grep '^DB_' .env | cut -d '=' -f1`])
